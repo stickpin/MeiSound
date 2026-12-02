@@ -1,0 +1,156 @@
+import Foundation
+
+enum Route: String, Codable, CaseIterable {
+    case one, two, both
+    var label: String { self == .one ? "1" : self == .two ? "2" : "1+2" }
+    var longLabel: String { self == .one ? "Output 1" : self == .two ? "Output 2" : "Both outputs" }
+    var next: Route { self == .one ? .two : self == .two ? .both : .one }
+}
+
+struct AppSetting: Codable, Equatable {
+    var volume: Float = 1
+    var muted = false
+    var route: Route = .one
+
+    var isDefault: Bool { volume >= 0.999 && !muted && route == .one }
+}
+
+struct Shortcut: Codable, Equatable, Hashable {
+    var keyCode: UInt32
+    var carbonModifiers: UInt32
+    var display: String
+}
+
+enum KeyMode: String, Codable { case macKeys, custom }
+
+struct TargetShortcuts: Codable, Equatable {
+    var mode: KeyMode = .custom
+    var down: Shortcut?
+    var up: Shortcut?
+    var mute: Shortcut?
+}
+
+enum ShortcutTarget: String, Codable, CaseIterable, Identifiable {
+    case output1, output2, input, system
+    var id: String { rawValue }
+    var title: String {
+        switch self {
+        case .output1: return "Output 1"
+        case .output2: return "Output 2"
+        case .input: return "Microphone"
+        case .system: return "System sounds"
+        }
+    }
+    var canUseMacKeys: Bool { self == .output1 || self == .output2 }
+}
+
+struct DeviceLook: Codable, Equatable {
+    var symbol: String?
+    var alias: String?
+}
+
+struct Settings: Codable, Equatable {
+    var favorites: [String] = []
+    var apps: [String: AppSetting] = [:]
+    var output2UID: String?
+    var output2Enabled = true
+    var systemSoundsRoute: Route = .one
+    /// When set, system sounds are pinned to this device (UID) instead of following output 1 or 2.
+    var systemSoundsUID: String?
+    var devices: [String: DeviceLook] = [:]
+    /// Software volume for devices without hardware volume, keyed by device UID.
+    var softVolume: [String: Float] = [:]
+    var shortcuts: [ShortcutTarget: TargetShortcuts] = [
+        .output1: TargetShortcuts(mode: .macKeys),
+        .output2: TargetShortcuts(mode: .custom),
+        .input: TargetShortcuts(),
+        .system: TargetShortcuts()
+    ]
+    var swapShortcut: Shortcut?
+    var openShortcut: Shortcut?
+    var showPercentages = true
+    var showHUD = true
+    var menuBarShowsDeviceIcon = false
+    var stepFraction: Float = 1.0 / 16.0
+    /// Devices hidden from the menu's pickers, keyed by device UID (separate lists, since one device can be both).
+    var hiddenOutputs: Set<String> = []
+    var hiddenInputs: Set<String> = []
+    /// Take over the Mac volume keys for output 1 so MeiSound's popup replaces the macOS one.
+    var replaceSystemHUD = false
+    /// Play a short click on the changed output when MeiSound changes its volume.
+    var playFeedback = false
+    /// Bluetooth addresses hidden from the pickers' "Bluetooth – not connected" section.
+    var hiddenBluetooth: Set<String> = []
+
+    func shortcuts(for t: ShortcutTarget) -> TargetShortcuts { shortcuts[t] ?? TargetShortcuts() }
+}
+
+extension Settings {
+    /// Tolerant decoding: keys missing from an older settings file keep their defaults
+    /// instead of making the whole file unreadable.
+    init(from decoder: Decoder) throws {
+        self.init()
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        func v<T: Decodable>(_ k: CodingKeys, _ d: T) -> T { (try? c.decodeIfPresent(T.self, forKey: k)) ?? d }
+        favorites = v(.favorites, favorites)
+        apps = v(.apps, apps)
+        output2UID = v(.output2UID, output2UID)
+        output2Enabled = v(.output2Enabled, output2Enabled)
+        systemSoundsRoute = v(.systemSoundsRoute, systemSoundsRoute)
+        systemSoundsUID = v(.systemSoundsUID, systemSoundsUID)
+        devices = v(.devices, devices)
+        softVolume = v(.softVolume, softVolume)
+        shortcuts = v(.shortcuts, shortcuts)
+        swapShortcut = v(.swapShortcut, swapShortcut)
+        openShortcut = v(.openShortcut, openShortcut)
+        showPercentages = v(.showPercentages, showPercentages)
+        showHUD = v(.showHUD, showHUD)
+        menuBarShowsDeviceIcon = v(.menuBarShowsDeviceIcon, menuBarShowsDeviceIcon)
+        stepFraction = v(.stepFraction, stepFraction)
+        hiddenOutputs = v(.hiddenOutputs, hiddenOutputs)
+        hiddenInputs = v(.hiddenInputs, hiddenInputs)
+        replaceSystemHUD = v(.replaceSystemHUD, replaceSystemHUD)
+        playFeedback = v(.playFeedback, playFeedback)
+        hiddenBluetooth = v(.hiddenBluetooth, hiddenBluetooth)
+    }
+}
+
+enum SettingsStore {
+    static var url: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("MeiSound", isDirectory: true)
+        try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+        return base.appendingPathComponent("settings.json")
+    }
+
+    static func load() -> Settings {
+        guard let data = try? Data(contentsOf: url),
+              let s = try? JSONDecoder().decode(Settings.self, from: data) else { return Settings() }
+        return s
+    }
+
+    private static let saveQueue = DispatchQueue(label: "MeiSound.SettingsSave", qos: .utility)
+    private static var pendingSave: DispatchWorkItem?
+
+    /// Coalesced: settings can change many times a second (dragging a slider), so the file is
+    /// written once, off the main thread, after changes pause for a moment.
+    @MainActor static func save(_ s: Settings) {
+        pendingSave?.cancel()
+        let work = DispatchWorkItem { write(s) }
+        pendingSave = work
+        saveQueue.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// Immediate write, for quitting.
+    @MainActor static func saveNow(_ s: Settings) {
+        pendingSave?.cancel()
+        pendingSave = nil
+        saveQueue.sync { write(s) }
+    }
+
+    private static func write(_ s: Settings) {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        if let data = try? enc.encode(s) { try? data.write(to: url, options: .atomic) }
+    }
+}

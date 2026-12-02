@@ -1,0 +1,124 @@
+import CoreAudio
+import AudioToolbox
+import Foundation
+
+struct AudioDevice: Identifiable, Hashable {
+    let id: AudioObjectID
+    let uid: String
+    let name: String
+    let hasOutput: Bool
+    let hasInput: Bool
+    let transport: UInt32
+
+    /// SF Symbol guessed from the connection type and name; the user can override it.
+    var defaultSymbol: String {
+        let n = name.lowercased()
+        if n.contains("airpods") || n.contains("buds") { return "airpods" }
+        if n.contains("headphone") || n.contains("headset") { return "headphones" }
+        switch transport {
+        case kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE: return "headphones"
+        case kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort: return "display"
+        case kAudioDeviceTransportTypeAirPlay: return "airplayaudio"
+        case kAudioDeviceTransportTypeBuiltIn: return hasOutput ? "laptopcomputer" : "mic"
+        case kAudioDeviceTransportTypeUSB: return hasOutput ? "hifispeaker" : "mic"
+        default: return hasOutput ? "speaker.wave.2" : "mic"
+        }
+    }
+}
+
+enum Scope {
+    case output, input
+    var value: AudioObjectPropertyScope {
+        self == .output ? kAudioDevicePropertyScopeOutput : kAudioDevicePropertyScopeInput
+    }
+}
+
+/// Device enumeration, default devices and device volume.
+enum Devices {
+    static func all() -> [AudioDevice] {
+        let ids = AO.getArray(AO.system, AO.address(kAudioHardwarePropertyDevices), of: AudioObjectID.self)
+        return ids.compactMap { id in
+            guard let uid = AO.getString(id, AO.address(kAudioDevicePropertyDeviceUID)) else { return nil }
+            // Skip our own private aggregates and other hidden devices.
+            if uid.hasPrefix("MeiSound-") { return nil }
+            let name = AO.getString(id, AO.address(kAudioObjectPropertyName)) ?? uid
+            let transport: UInt32 = AO.get(id, AO.address(kAudioDevicePropertyTransportType), default: 0)
+            if transport == kAudioDeviceTransportTypeAggregate && name.hasPrefix("CADefaultDeviceAggregate") { return nil }
+            return AudioDevice(id: id, uid: uid, name: name,
+                               hasOutput: channelCount(id, .output) > 0,
+                               hasInput: channelCount(id, .input) > 0,
+                               transport: transport)
+        }
+    }
+
+    static func channelCount(_ id: AudioObjectID, _ scope: Scope) -> Int {
+        var addr = AO.address(kAudioDevicePropertyStreamConfiguration, scope.value)
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(id, &addr, 0, nil, &size) == noErr, size > 0 else { return 0 }
+        let raw = UnsafeMutableRawPointer.allocate(byteCount: Int(size), alignment: MemoryLayout<AudioBufferList>.alignment)
+        defer { raw.deallocate() }
+        guard AudioObjectGetPropertyData(id, &addr, 0, nil, &size, raw) == noErr else { return 0 }
+        let list = UnsafeMutableAudioBufferListPointer(raw.assumingMemoryBound(to: AudioBufferList.self))
+        return list.reduce(0) { $0 + Int($1.mNumberChannels) }
+    }
+
+    static func streamCount(_ id: AudioObjectID, _ scope: Scope) -> Int {
+        AO.getArray(id, AO.address(kAudioDevicePropertyStreams, scope.value), of: AudioStreamID.self).count
+    }
+
+    static func id(forUID uid: String) -> AudioObjectID? {
+        all().first { $0.uid == uid }?.id
+    }
+
+    // MARK: Defaults
+
+    static func defaultOutput() -> AudioObjectID {
+        AO.get(AO.system, AO.address(kAudioHardwarePropertyDefaultOutputDevice), default: AudioObjectID(kAudioObjectUnknown))
+    }
+    static func defaultInput() -> AudioObjectID {
+        AO.get(AO.system, AO.address(kAudioHardwarePropertyDefaultInputDevice), default: AudioObjectID(kAudioObjectUnknown))
+    }
+    static func defaultSystemOutput() -> AudioObjectID {
+        AO.get(AO.system, AO.address(kAudioHardwarePropertyDefaultSystemOutputDevice), default: AudioObjectID(kAudioObjectUnknown))
+    }
+    static func setDefaultOutput(_ id: AudioObjectID) { AO.set(AO.system, AO.address(kAudioHardwarePropertyDefaultOutputDevice), id) }
+    static func setDefaultInput(_ id: AudioObjectID) { AO.set(AO.system, AO.address(kAudioHardwarePropertyDefaultInputDevice), id) }
+    static func setDefaultSystemOutput(_ id: AudioObjectID) { AO.set(AO.system, AO.address(kAudioHardwarePropertyDefaultSystemOutputDevice), id) }
+
+    // MARK: Volume
+
+    private static func volumeAddress(_ scope: Scope) -> AudioObjectPropertyAddress {
+        AO.address(kAudioHardwareServiceDeviceProperty_VirtualMainVolume, scope.value)
+    }
+
+    static func hasHardwareVolume(_ id: AudioObjectID, _ scope: Scope) -> Bool {
+        AO.settable(id, volumeAddress(scope))
+    }
+
+    static func volume(_ id: AudioObjectID, _ scope: Scope) -> Float {
+        var addr = volumeAddress(scope)
+        var value: Float32 = 1
+        var size = UInt32(MemoryLayout<Float32>.size)
+        let status = AudioHardwareServiceGetPropertyData(id, &addr, 0, nil, &size, &value)
+        return status == noErr ? value : 1
+    }
+
+    static func setVolume(_ id: AudioObjectID, _ scope: Scope, _ value: Float) {
+        var addr = volumeAddress(scope)
+        var v = Float32(max(0, min(1, value)))
+        AudioHardwareServiceSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<Float32>.size), &v)
+    }
+
+    static func isMuted(_ id: AudioObjectID, _ scope: Scope) -> Bool {
+        let v: UInt32 = AO.get(id, AO.address(kAudioDevicePropertyMute, scope.value), default: 0)
+        return v != 0
+    }
+
+    static func setMuted(_ id: AudioObjectID, _ scope: Scope, _ muted: Bool) {
+        AO.set(id, AO.address(kAudioDevicePropertyMute, scope.value), UInt32(muted ? 1 : 0))
+    }
+
+    static func volumeAddresses(_ scope: Scope) -> [AudioObjectPropertyAddress] {
+        [volumeAddress(scope), AO.address(kAudioDevicePropertyMute, scope.value)]
+    }
+}

@@ -1,0 +1,659 @@
+import AppKit
+import SwiftUI
+import CoreAudio
+import Combine
+import ServiceManagement
+
+/// A row in the Favorites or Also playing list.
+struct AppRow: Identifiable, Equatable {
+    var id: String { bundleID }
+    let bundleID: String
+    let name: String
+    let isPlaying: Bool
+    let isRunning: Bool
+    let setting: AppSetting
+}
+
+@MainActor
+final class AppState: ObservableObject {
+    // Devices
+    @Published private(set) var outputs: [AudioDevice] = []
+    @Published private(set) var inputs: [AudioDevice] = []
+    @Published private(set) var output1: AudioDevice?
+    @Published private(set) var output2: AudioDevice?
+    @Published private(set) var input: AudioDevice?
+
+    // Levels (0...1)
+    @Published private(set) var output1Volume: Float = 0.5
+    @Published private(set) var output1Muted = false
+    @Published private(set) var output2Volume: Float = 0.5
+    @Published private(set) var output2Muted = false
+    @Published private(set) var inputVolume: Float = 1
+    @Published private(set) var inputMuted = false
+    @Published private(set) var alertVolume: Float = 1
+
+    // Apps
+    @Published private(set) var favoriteRows: [AppRow] = []
+    @Published private(set) var otherRows: [AppRow] = []
+
+    @Published var settings: Settings { didSet { if settings != oldValue { SettingsStore.save(settings) } } }
+    /// Selected tab in the Settings window ("devices", "shortcuts", "general", "about").
+    @Published var settingsTab = "devices"
+    /// SwiftUI's open-Settings action, captured from the menu bar label so AppKit code
+    /// (the right-click menu) can open the Settings window too.
+    var openSettingsAction: (() -> Void)?   // set by AppDelegate: shows SettingsWindow
+    // Bluetooth
+    @Published private(set) var bluetoothDevices: [BluetoothAudioDevice] = []
+    /// Every paired Bluetooth audio device (for Settings).
+    @Published private(set) var pairedBluetooth: [BluetoothAudioDevice] = []
+    @Published private(set) var connectingAddress: String?
+    @Published var bluetoothError: String?
+    private let bluetooth = BluetoothAudio()
+    @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
+
+    private var liveApps: [String: AudioApp] = [:]
+    private var lastPlayed: [String: Date] = [:]
+    private var firstSeen: [String: Date] = [:]
+    private let engine = TapEngine()
+    private let mediaKeys = MediaKeyTap()
+    private var timer: Timer?
+    private var systemListeners: [ListenerToken] = []
+    private var volumeListeners: [ListenerToken] = []
+    private var suppressHUDUntil = Date.distantPast
+    /// After MeiSound itself changes an output's volume/mute, listener reads are ignored for a
+    /// moment: some devices (Bluetooth especially) report the old state briefly, which made the
+    /// icons flicker between muted and unmuted.
+    private var ownChangeUntil: [Int: Date] = [:]
+    private var resyncWork: DispatchWorkItem?
+    /// Whether each output has hardware volume, cached per device list so a volume step
+    /// does not query Core Audio over and over.
+    private var hwVolume: [AudioObjectID: Bool] = [:]
+    /// Output 2's own device mute (output2Muted also covers "output 2 turned off").
+    private var output2DeviceMuted = false
+    /// Volume/mute writes can block for a while on some devices (Bluetooth), so they run here,
+    /// in order, instead of on the main thread.
+    private let deviceQueue = DispatchQueue(label: "MeiSound.DeviceWrites", qos: .userInitiated)
+
+    private func hasHW(_ d: AudioDevice) -> Bool {
+        if let v = hwVolume[d.id] { return v }
+        let v = Devices.hasHardwareVolume(d.id, .output)
+        hwVolume[d.id] = v
+        return v
+    }
+    private let grace: TimeInterval = 10
+
+    init() {
+        settings = SettingsStore.load()
+        reloadDevices()
+        listenToSystem()
+        refreshApps()
+        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refreshApps() }
+        }
+        alertVolume = AlertVolume.get()
+        mediaKeys.onKey = { [weak self] key, fine in self?.handleMediaKey(key, fine: fine) }
+        configureShortcuts()
+        bluetooth.onChange = { [weak self] in self?.refreshBluetooth() }
+        bluetooth.startWatching()
+        refreshBluetooth()
+        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.engine.stopAll()
+                SettingsStore.saveNow(self.settings)
+            }
+        }
+    }
+
+    // MARK: Devices
+
+    private func listenToSystem() {
+        let sels = [kAudioHardwarePropertyDevices, kAudioHardwarePropertyDefaultOutputDevice,
+                    kAudioHardwarePropertyDefaultInputDevice, kAudioHardwarePropertyDefaultSystemOutputDevice]
+        systemListeners = sels.map { sel in
+            AO.listen(AO.system, AO.address(sel)) { [weak self] in
+                Task { @MainActor in self?.reloadDevices() }
+            }
+        }
+    }
+
+    func reloadDevices() {
+        let all = Devices.all()
+        hwVolume.removeAll()
+        outputs = all.filter(\.hasOutput)
+        inputs = all.filter(\.hasInput)
+        let d1 = Devices.defaultOutput()
+        output1 = outputs.first { $0.id == d1 }
+        let di = Devices.defaultInput()
+        input = inputs.first { $0.id == di }
+
+        if settings.output2UID == nil {
+            settings.output2UID = outputs.first { $0.id != d1 && !settings.hiddenOutputs.contains($0.uid) }?.uid
+        }
+        output2 = outputs.first { $0.uid == settings.output2UID && $0.id != d1 }
+
+        applySystemSoundsRoute()
+        readLevels()
+        listenToVolumes()
+        applyRouting()
+        updateMediaKeyTap()
+    }
+
+    private func listenToVolumes() {
+        volumeListeners.forEach { $0.remove() }
+        volumeListeners.removeAll()
+        let targets: [(AudioDevice?, Scope, Int)] = [(output1, .output, 1), (output2, .output, 2), (input, .input, 0)]
+        for (dev, scope, which) in targets {
+            guard let d = dev else { continue }
+            for addr in Devices.volumeAddresses(scope) {
+                volumeListeners.append(AO.listen(d.id, addr) { [weak self] in
+                    Task { @MainActor in self?.externalVolumeChange(which) }
+                })
+            }
+        }
+    }
+
+    private func readLevels() {
+        // Assign only on change: every @Published write re-renders the menu.
+        func put<T: Equatable>(_ kp: ReferenceWritableKeyPath<AppState, T>, _ v: T) {
+            if self[keyPath: kp] != v { self[keyPath: kp] = v }
+        }
+        if let d = output1 {
+            put(\.output1Volume, level(of: d))
+            put(\.output1Muted, Devices.isMuted(d.id, .output))
+        }
+        if let d = output2 {
+            output2DeviceMuted = Devices.isMuted(d.id, .output)
+            put(\.output2Volume, level(of: d))
+            put(\.output2Muted, !settings.output2Enabled || output2DeviceMuted)
+        }
+        if let d = input {
+            put(\.inputVolume, Devices.volume(d.id, .input))
+            put(\.inputMuted, Devices.isMuted(d.id, .input))
+        }
+    }
+
+    private func level(of d: AudioDevice) -> Float {
+        hasHW(d) ? Devices.volume(d.id, .output) : (settings.softVolume[d.uid] ?? 1)
+    }
+
+    private func externalVolumeChange(_ which: Int) {
+        if let until = ownChangeUntil[which], Date() < until { return }
+        let before2 = output2Volume, beforeMute2 = output2Muted
+        readLevels()
+        if which == 2, before2 != output2Volume || beforeMute2 != output2Muted { applyRouting() }
+        // Output 2 changes from anywhere get our popup. Output 1 changes from the Mac
+        // volume keys already get the macOS popup, so we stay quiet to avoid two.
+        if which == 2, Date() > suppressHUDUntil, before2 != output2Volume || beforeMute2 != output2Muted {
+            showHUD(for: 2)
+        }
+    }
+
+    // MARK: Output and input controls
+
+    func setOutput1(_ d: AudioDevice) {
+        if d.uid == settings.output2UID { settings.output2UID = output1?.uid }
+        Devices.setDefaultOutput(d.id)
+    }
+
+    func setOutput2(_ d: AudioDevice) {
+        if d.id == output1?.id, let old2 = output2 {
+            Devices.setDefaultOutput(old2.id)
+        }
+        settings.output2UID = d.uid
+        reloadDevices()
+    }
+
+    func setInput(_ d: AudioDevice) { Devices.setDefaultInput(d.id) }
+
+    // MARK: Bluetooth
+
+    /// Paired Bluetooth audio devices that aren't connected, minus ones the user hid.
+    func refreshBluetooth() {
+        let paired = BluetoothAudio.pairedAudioDevices()
+        if paired != pairedBluetooth { pairedBluetooth = paired }
+        let list = paired.filter { bt in
+            !bt.isConnected && !isBluetoothHidden(bt)
+                && !settings.hiddenOutputs.contains { $0.lowercased().contains(bt.address.lowercased()) }
+        }
+        if list != bluetoothDevices { bluetoothDevices = list }
+    }
+
+    func isBluetoothHidden(_ bt: BluetoothAudioDevice) -> Bool { settings.hiddenBluetooth.contains(bt.address.lowercased()) }
+
+    func setBluetoothHidden(_ hidden: Bool, _ bt: BluetoothAudioDevice) {
+        if hidden { settings.hiddenBluetooth.insert(bt.address.lowercased()) } else { settings.hiddenBluetooth.remove(bt.address.lowercased()) }
+        refreshBluetooth()
+    }
+
+    /// Connects a paired device, waits for its Core Audio output to appear, then makes it output 1 or 2.
+    func connectBluetooth(_ bt: BluetoothAudioDevice, asOutput which: Int) {
+        guard connectingAddress == nil else { return }
+        connectingAddress = bt.address
+        bluetoothError = nil
+        BluetoothAudio.connect(bt) { [weak self] ok in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if ok { self.waitForOutput(bt, which: which, deadline: Date().addingTimeInterval(15)) }
+                else { self.bluetoothFailed(bt) }
+            }
+        }
+    }
+
+    private func waitForOutput(_ bt: BluetoothAudioDevice, which: Int, deadline: Date) {
+        reloadDevices()
+        if let d = outputs.first(where: { bt.matches($0) }) {
+            connectingAddress = nil
+            which == 1 ? setOutput1(d) : setOutput2(d)
+            refreshBluetooth()
+            return
+        }
+        guard Date() < deadline else { bluetoothFailed(bt); return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.waitForOutput(bt, which: which, deadline: deadline)
+        }
+    }
+
+    private func bluetoothFailed(_ bt: BluetoothAudioDevice) {
+        connectingAddress = nil
+        bluetoothError = "Couldn’t connect to \(bt.name)"
+        refreshBluetooth()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5) { [weak self] in
+            if self?.bluetoothError?.contains(bt.name) == true { self?.bluetoothError = nil }
+        }
+    }
+
+    func disconnectBluetooth(_ d: AudioDevice) { BluetoothAudio.disconnect(d) }
+
+    // MARK: Hidden devices
+
+    /// Devices offered in the menu's pickers. A hidden device that is currently selected still shows.
+    var visibleOutputs: [AudioDevice] {
+        outputs.filter { !settings.hiddenOutputs.contains($0.uid) || $0.id == output1?.id || $0.id == output2?.id }
+    }
+    var visibleInputs: [AudioDevice] {
+        inputs.filter { !settings.hiddenInputs.contains($0.uid) || $0.id == input?.id }
+    }
+    func isHidden(_ d: AudioDevice, output: Bool) -> Bool {
+        output ? settings.hiddenOutputs.contains(d.uid) : settings.hiddenInputs.contains(d.uid)
+    }
+    func setHidden(_ hidden: Bool, _ d: AudioDevice, output: Bool) {
+        if output {
+            if hidden { settings.hiddenOutputs.insert(d.uid) } else { settings.hiddenOutputs.remove(d.uid) }
+        } else {
+            if hidden { settings.hiddenInputs.insert(d.uid) } else { settings.hiddenInputs.remove(d.uid) }
+        }
+    }
+
+    func swapOutputs() {
+        guard let o1 = output1, let o2 = output2 else { return }
+        settings.output2UID = o1.uid
+        Devices.setDefaultOutput(o2.id)
+    }
+
+    func setVolume(output which: Int, _ v: Float, fromShortcut: Bool = false) {
+        guard let d = which == 1 ? output1 : output2 else { return }
+        let v = max(0, min(1, v))
+        suppressHUDUntil = Date().addingTimeInterval(0.3)
+        markOwnChange(which)
+        let shouldMute = v <= 0.0001
+        let hw = hasHW(d)
+        if hw {
+            // A device's lowest hardware step is often not silent, so 0% also mutes (like macOS).
+            // Unmute before raising and mute after lowering, so the device never briefly plays
+            // the new level muted (or the old level unmuted).
+            let id = d.id
+            deviceQueue.async {
+                let isMuted = Devices.isMuted(id, .output)
+                if !shouldMute && isMuted { Devices.setMuted(id, .output, false) }
+                Devices.setVolume(id, .output, v)
+                if shouldMute && !isMuted { Devices.setMuted(id, .output, true) }
+            }
+        } else {
+            settings.softVolume[d.uid] = v
+        }
+        if which == 2, !settings.output2Enabled, v > 0 { settings.output2Enabled = true }
+        // Show what was asked for right away (the device catches up on deviceQueue);
+        // only publish values that actually changed, so the menu re-renders less.
+        if which == 1 {
+            if output1Volume != v { output1Volume = v }
+            if hw, output1Muted != shouldMute { output1Muted = shouldMute }
+        } else {
+            if hw { output2DeviceMuted = shouldMute }
+            let m = !settings.output2Enabled || (hw && shouldMute)
+            if output2Volume != v { output2Volume = v }
+            if output2Muted != m { output2Muted = m }
+        }
+        if which == 2 || !hw { applyRouting() }
+        if fromShortcut {
+            showHUD(for: which)
+            playFeedback(output: which)
+        }
+    }
+
+    /// The volume feedback click when an output changes (sliders call this when the drag ends).
+    /// Like macOS, it plays on the device chosen for system sounds, whichever output changed.
+    func playFeedback(output which: Int) {
+        guard settings.playFeedback, let target = systemSoundsDevice else { return }
+        let vol = which == 1 ? output1Volume : output2Volume
+        let muted = which == 1 ? output1Muted : output2Muted
+        guard !muted, vol > 0.0001 else { return }
+        // The click's loudness reflects the changed output's new level. If it plays on that same
+        // device, the device volume already does that; software-volume targets scale by their level.
+        let changed = which == 1 ? output1 : output2
+        let targetLevel: Float = hasHW(target) ? 1 : (settings.softVolume[target.uid] ?? 1)
+        let gain: Float = target.id == changed?.id ? (hasHW(target) ? 1 : vol) : vol * targetLevel
+        VolumeFeedback.shared.play(onDeviceUID: target.uid, volume: gain)
+    }
+
+    private func markOwnChange(_ which: Int) {
+        ownChangeUntil[which] = Date().addingTimeInterval(0.4)
+        // Once things settle, read the real state once in case the device did something else.
+        resyncWork?.cancel()
+        // Queued behind the pending device writes, so it reads their result.
+        let work = DispatchWorkItem { [weak self, deviceQueue] in
+            deviceQueue.async {
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    self.readLevels()
+                    self.applyRouting()
+                }
+            }
+        }
+        resyncWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    func toggleMute(output which: Int, fromShortcut: Bool = false) {
+        if which == 2 {
+            settings.output2Enabled.toggle()
+            output2Muted = !settings.output2Enabled || output2DeviceMuted
+            applyRouting()
+        } else if let d = output1 {
+            markOwnChange(1)
+            let newMuted = !output1Muted
+            let id = d.id
+            deviceQueue.async { Devices.setMuted(id, .output, newMuted) }
+            output1Muted = newMuted
+        }
+        if fromShortcut { showHUD(for: which) }
+    }
+
+    func setInputVolume(_ v: Float) {
+        guard let d = input else { return }
+        Devices.setVolume(d.id, .input, v)
+        readLevels()
+    }
+
+    func toggleInputMute() {
+        guard let d = input else { return }
+        Devices.setMuted(d.id, .input, !Devices.isMuted(d.id, .input))
+        readLevels()
+    }
+
+    func setAlertVolume(_ v: Float) {
+        alertVolume = max(0, min(1, v))
+        AlertVolume.set(alertVolume)
+    }
+
+    func setSystemSoundsRoute(_ r: Route) {
+        settings.systemSoundsRoute = r == .both ? .one : r
+        settings.systemSoundsUID = nil
+        applySystemSoundsRoute()
+    }
+
+    /// Pins system sounds to one device; nil goes back to following the route (output 1 or 2).
+    func setSystemSoundsDevice(_ d: AudioDevice?) {
+        settings.systemSoundsUID = d?.uid
+        applySystemSoundsRoute()
+    }
+
+    /// The device system sounds actually play on. A pinned device that is disconnected falls back to output 1.
+    var systemSoundsDevice: AudioDevice? {
+        if let uid = settings.systemSoundsUID {
+            return outputs.first { $0.uid == uid } ?? output1
+        }
+        return settings.systemSoundsRoute == .two ? (output2 ?? output1) : output1
+    }
+
+    /// True while system sounds are pinned to a connected device of their own.
+    var systemSoundsPinned: Bool {
+        guard let uid = settings.systemSoundsUID else { return false }
+        return outputs.contains { $0.uid == uid }
+    }
+
+    private func applySystemSoundsRoute() {
+        if let t = systemSoundsDevice, Devices.defaultSystemOutput() != t.id { Devices.setDefaultSystemOutput(t.id) }
+    }
+
+    private func showHUD(for which: Int) {
+        guard settings.showHUD, let d = which == 1 ? output1 : output2 else { return }
+        let vol = which == 1 ? output1Volume : output2Volume
+        let muted = which == 1 ? output1Muted : output2Muted
+        VolumeHUD.shared.show(symbol: symbol(for: d), level: vol, muted: muted)
+    }
+
+    // MARK: Device looks
+
+    func symbol(for d: AudioDevice) -> String { settings.devices[d.uid]?.symbol ?? d.defaultSymbol }
+    func displayName(for d: AudioDevice) -> String {
+        let a = settings.devices[d.uid]?.alias ?? ""
+        return a.isEmpty ? d.name : a
+    }
+    func setSymbol(_ s: String, for d: AudioDevice) { settings.devices[d.uid, default: DeviceLook()].symbol = s }
+    func setAlias(_ a: String, for d: AudioDevice) { settings.devices[d.uid, default: DeviceLook()].alias = a }
+
+    var menuBarSymbol: String {
+        if output1Muted || output1Volume <= 0.001 { return "speaker.slash.fill" }
+        if settings.menuBarShowsDeviceIcon, let d = output1 { return symbol(for: d) }
+        return "speaker.wave.3.fill"
+    }
+
+    // MARK: Apps
+
+    func refreshApps() {
+        let snap = Processes.snapshot()
+        let now = Date()
+        var map: [String: AudioApp] = [:]
+        for a in snap {
+            map[a.bundleID] = a
+            if firstSeen[a.bundleID] == nil { firstSeen[a.bundleID] = now }
+            if a.isPlaying { lastPlayed[a.bundleID] = now }
+        }
+        let changed = map != liveApps
+        liveApps = map
+        rebuildRows()
+        if changed { applyRouting() }
+    }
+
+    private func isRecentlyPlaying(_ id: String) -> Bool {
+        guard let t = lastPlayed[id] else { return false }
+        return Date().timeIntervalSince(t) < grace
+    }
+
+    private func rebuildRows() {
+        favoriteRows = settings.favorites.map { id in
+            AppRow(bundleID: id,
+                   name: liveApps[id]?.name ?? Processes.name(forBundleID: id),
+                   isPlaying: liveApps[id] != nil && isRecentlyPlaying(id),
+                   isRunning: liveApps[id] != nil || !NSRunningApplication.runningApplications(withBundleIdentifier: id).isEmpty,
+                   setting: settings.apps[id] ?? AppSetting())
+        }
+        otherRows = liveApps.values
+            .filter { !settings.favorites.contains($0.bundleID) && isRecentlyPlaying($0.bundleID) }
+            .sorted { (firstSeen[$0.bundleID] ?? .distantPast) > (firstSeen[$1.bundleID] ?? .distantPast) }
+            .map { AppRow(bundleID: $0.bundleID, name: $0.name, isPlaying: true, isRunning: true,
+                          setting: settings.apps[$0.bundleID] ?? AppSetting()) }
+    }
+
+    func updateApp(_ id: String, _ change: (inout AppSetting) -> Void) {
+        var s = settings.apps[id] ?? AppSetting()
+        change(&s)
+        settings.apps[id] = s.isDefault ? nil : s
+        rebuildRows()
+        applyRouting()
+    }
+
+    func toggleFavorite(_ id: String) {
+        if let i = settings.favorites.firstIndex(of: id) {
+            settings.favorites.remove(at: i)
+        } else {
+            settings.favorites.append(id)
+        }
+        rebuildRows()
+    }
+
+    func moveFavorite(_ id: String, before target: String) {
+        guard id != target, let from = settings.favorites.firstIndex(of: id) else { return }
+        var f = settings.favorites
+        f.remove(at: from)
+        let to = f.firstIndex(of: target) ?? f.count
+        f.insert(id, at: to)
+        settings.favorites = f
+        rebuildRows()
+    }
+
+    func addFavorite(bundleID: String) {
+        guard !settings.favorites.contains(bundleID) else { return }
+        settings.favorites.append(bundleID)
+        rebuildRows()
+    }
+
+    // MARK: Routing
+
+    /// Builds the per-output tap plan. Apps left at 100% on output 1 get no tap at all.
+    func applyRouting() {
+        guard let o1 = output1 else { engine.stopAll(); return }
+        let o2 = output2
+        let o2On = settings.output2Enabled
+        let soft1: Float = hasHW(o1) ? 1 : (settings.softVolume[o1.uid] ?? 1)
+        // Everything on output 2 comes through our taps, so 0% (or a muted device) also
+        // zeroes the tap gain. That keeps it silent even on devices without a working mute.
+        let soft2: Float = o2.map { d in
+            if hasHW(d) {
+                // Uses the levels we already track (kept current by listeners and setVolume)
+                // instead of reading the device on every step.
+                return (output2Volume <= 0.0001 || output2DeviceMuted) ? 0 : 1
+            }
+            return settings.softVolume[d.uid] ?? 1
+        } ?? 1
+
+        var plan: [String: [TapRequest]] = [o1.uid: []]
+        if let o2 { plan[o2.uid] = [] }
+
+        for (id, app) in liveApps.sorted(by: { $0.key < $1.key }) {
+            let s = settings.apps[id] ?? AppSetting()
+            var route = s.route
+            if o2 == nil && route != .one { route = .one }
+            let needsTap = !s.isDefault || soft1 < 0.999
+            guard needsTap || (route != .one) else { continue }
+            let g: Float = s.muted ? 0 : s.volume
+            if route == .one || route == .both {
+                plan[o1.uid]?.append(TapRequest(key: id, processObjects: app.processObjects, gain: g * soft1))
+            }
+            if let o2, route == .two || route == .both {
+                plan[o2.uid]?.append(TapRequest(key: id, processObjects: app.processObjects, gain: o2On ? g * soft2 : 0))
+            }
+        }
+        engine.apply(plan)
+    }
+
+    // MARK: Shortcuts
+
+    func configureShortcuts() {
+        let hk = HotkeyManager.shared
+        hk.removeAll()
+        for t in ShortcutTarget.allCases {
+            let sc = settings.shortcuts(for: t)
+            if sc.mode == .macKeys { continue }
+            if let s = sc.down { hk.register(s) { [weak self] in self?.step(t, -1) } }
+            if let s = sc.up { hk.register(s) { [weak self] in self?.step(t, 1) } }
+            if let s = sc.mute { hk.register(s) { [weak self] in self?.mute(t) } }
+        }
+        if let s = settings.swapShortcut { hk.register(s) { [weak self] in self?.swapOutputs() } }
+        updateMediaKeyTap()
+    }
+
+    func setShortcut(_ t: ShortcutTarget, _ change: (inout TargetShortcuts) -> Void) {
+        var sc = settings.shortcuts(for: t)
+        change(&sc)
+        // Only one output can own the Mac volume keys.
+        if sc.mode == .macKeys {
+            for other in [ShortcutTarget.output1, .output2] where other != t {
+                settings.shortcuts[other, default: TargetShortcuts()].mode = .custom
+            }
+        }
+        settings.shortcuts[t] = sc
+        configureShortcuts()
+    }
+
+    private func step(_ t: ShortcutTarget, _ dir: Float, fine: Bool = false) {
+        let d = settings.stepFraction / (fine ? 4 : 1) * dir
+        switch t {
+        case .output1: setVolume(output: 1, output1Volume + d, fromShortcut: true)
+        case .output2: setVolume(output: 2, output2Volume + d, fromShortcut: true)
+        case .input: setInputVolume(inputVolume + d)
+        case .system: setAlertVolume(alertVolume + d)
+        }
+    }
+
+    private func mute(_ t: ShortcutTarget) {
+        switch t {
+        case .output1: toggleMute(output: 1, fromShortcut: true)
+        case .output2: toggleMute(output: 2, fromShortcut: true)
+        case .input: toggleInputMute()
+        case .system: setAlertVolume(alertVolume > 0 ? 0 : 0.5)
+        }
+    }
+
+    /// The key tap runs only when MeiSound must own the volume keys: output 2 uses them,
+    /// or output 1 uses them and either its device has no hardware volume or the user wants
+    /// MeiSound's popup to replace the macOS one.
+    private var volumeKeyOwner: ShortcutTarget? {
+        if settings.shortcuts(for: .output2).mode == .macKeys { return .output2 }
+        if settings.shortcuts(for: .output1).mode == .macKeys, let o1 = output1 {
+            if !hasHW(o1) { return .output1 }
+            if settings.replaceSystemHUD && settings.showHUD { return .output1 }
+        }
+        return nil
+    }
+
+    func setReplaceSystemHUD(_ on: Bool) {
+        settings.replaceSystemHUD = on
+        updateMediaKeyTap()
+    }
+
+    func setShowHUD(_ on: Bool) {
+        settings.showHUD = on
+        updateMediaKeyTap()
+    }
+
+    private func updateMediaKeyTap() {
+        if volumeKeyOwner != nil { mediaKeys.start() } else { mediaKeys.stop() }
+    }
+
+    private func handleMediaKey(_ key: MediaKeyTap.Key, fine: Bool) {
+        guard let owner = volumeKeyOwner else { return }
+        switch key {
+        case .up: step(owner, 1, fine: fine)
+        case .down: step(owner, -1, fine: fine)
+        case .mute: mute(owner)
+        }
+    }
+
+    // MARK: Login item
+
+    func openSettings(tab: String? = nil) {
+        if let tab { settingsTab = tab }
+        openSettingsAction?()
+    }
+
+    func setLaunchAtLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+        } catch {
+            NSLog("MeiSound login item: \(error)")
+        }
+        launchAtLogin = SMAppService.mainApp.status == .enabled
+    }
+}

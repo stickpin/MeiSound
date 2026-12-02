@@ -1,0 +1,426 @@
+import SwiftUI
+import AppKit
+
+/// Settings panes share one size; the window (SettingsWindow) puts them in toolbar tabs.
+extension View {
+    func settingsPaneSize() -> some View { frame(width: 640, height: 520) }
+}
+
+// MARK: Devices
+
+private let iconChoices = [
+    // Headphones & earbuds
+    "headphones", "headset", "airpods", "airpods.gen3", "airpodspro", "airpodsmax",
+    "beats.headphones", "beats.earphones", "beats.studiobuds", "earbuds", "earpods",
+    // Speakers
+    "speaker.wave.2", "speaker.wave.3", "hifispeaker", "hifispeaker.2", "hifispeaker.and.homepod",
+    "homepod", "homepod.mini", "homepod.2", "tv.and.hifispeaker.fill",
+    // Mixers, interfaces, receivers
+    "slider.vertical.3", "slider.horizontal.3", "dial.medium", "dial.low", "hifireceiver", "radio",
+    "pianokeys", "guitars",
+    // Screens & computers
+    "display", "display.2", "tv", "appletv", "laptopcomputer", "desktopcomputer", "macmini", "macstudio",
+    "iphone", "ipad", "phone",
+    // Other
+    "airplayaudio", "car", "music.note", "music.quarternote.3", "music.note.list", "waveform",
+    "waveform.circle", "mic", "music.mic", "bell", "gamecontroller"
+]
+
+struct DevicesPane: View {
+    @EnvironmentObject var state: AppState
+    @State private var selection: String?
+
+    /// Selection keys carry the section ("out:"/"in:") so a device that is both is highlighted only where clicked.
+    private var selectedUID: String? {
+        guard let s = selection, let i = s.firstIndex(of: ":") else { return nil }
+        return String(s[s.index(after: i)...])
+    }
+
+    private func header(_ title: String) -> some View {
+        Text(title)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(.horizontal, 8)
+            .padding(.top, 10)
+            .padding(.bottom, 4)
+            .background(.bar)
+    }
+
+    private func row(_ d: AudioDevice, hidden: Bool, key: String) -> some View {
+        let on = selection == key || (selection == nil && all.first?.uid == d.uid && key.hasPrefix("out:"))
+        return Button { selection = key } label: {
+            DeviceListRow(device: d, hidden: hidden)
+                .foregroundStyle(on ? Color.white : Color.primary)
+                .padding(.horizontal, 8)
+                .frame(height: 32)
+                .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.accentColor : .clear))
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private func btRow(_ bt: BluetoothAudioDevice) -> some View {
+        let key = "bt:" + bt.address
+        let on = selection == key
+        let hidden = state.isBluetoothHidden(bt)
+        return Button { selection = key } label: {
+            HStack {
+                AlignedLabel(title: bt.name, symbol: bt.symbol).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 4)
+                if hidden { Image(systemName: "eye.slash").foregroundStyle(.secondary).help("Hidden from the menu") }
+            }
+            .opacity(hidden ? 0.5 : 1)
+            .foregroundStyle(on ? Color.white : Color.primary)
+            .padding(.horizontal, 8)
+            .frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.accentColor : .clear))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+    }
+
+    private var all: [AudioDevice] {
+        var seen = Set<String>()
+        return (state.outputs + state.inputs).filter { seen.insert($0.uid).inserted }
+    }
+
+    var body: some View {
+        HStack(spacing: 0) {
+            // A plain scroll view instead of a sidebar List: the List's first section header grew
+            // into a tall blank band on recent macOS. Headers stay pinned while scrolling.
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 2, pinnedViews: [.sectionHeaders]) {
+                    Section {
+                        ForEach(state.outputs) { d in
+                            row(d, hidden: state.isHidden(d, output: true), key: "out:" + d.uid)
+                        }
+                    } header: { header("Outputs") }
+                    Section {
+                        ForEach(state.inputs) { d in
+                            row(d, hidden: state.isHidden(d, output: false), key: "in:" + d.uid)
+                        }
+                    } header: { header("Inputs") }
+                    if !state.pairedBluetooth.isEmpty {
+                        Section {
+                            ForEach(state.pairedBluetooth) { bt in
+                                btRow(bt)
+                            }
+                        } header: { header("Bluetooth") }
+                    }
+                }
+                .padding(.horizontal, 8)
+                .padding(.bottom, 8)
+            }
+            .frame(width: 220)
+            .background(Color.primary.opacity(0.03))
+            .onAppear { state.refreshBluetooth() }
+            Divider()
+
+            if let s = selection, s.hasPrefix("bt:"), let bt = state.pairedBluetooth.first(where: { "bt:" + $0.address == s }) {
+                BluetoothDetail(device: bt).id(bt.address)
+            } else if let uid = selectedUID ?? all.first?.uid, let d = all.first(where: { $0.uid == uid }) {
+                DeviceDetail(device: d).id(d.uid)
+            } else {
+                Text("No devices").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+    }
+}
+
+private struct DeviceListRow: View {
+    @EnvironmentObject var state: AppState
+    let device: AudioDevice
+    let hidden: Bool
+
+    var body: some View {
+        HStack {
+            AlignedLabel(title: state.displayName(for: device), symbol: state.symbol(for: device))
+                .lineLimit(1)
+                .truncationMode(.tail)
+            Spacer(minLength: 4)
+            if hidden { Image(systemName: "eye.slash").foregroundStyle(.secondary).help("Hidden from the menu") }
+        }
+        .opacity(hidden ? 0.5 : 1)
+    }
+}
+
+private struct BluetoothDetail: View {
+    @EnvironmentObject var state: AppState
+    let device: BluetoothAudioDevice
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: device.symbol)
+                    .font(.system(size: 30))
+                    .frame(width: 60, height: 60)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.08)))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.name).font(.headline)
+                    Text("Bluetooth · \(device.isConnected ? "Connected" : "Not connected")")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Text(device.address.uppercased()).font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Toggle("Show in the menu’s Bluetooth list", isOn: Binding(
+                    get: { !state.isBluetoothHidden(device) },
+                    set: { state.setBluetoothHidden(!$0, device) }))
+                Text("The Bluetooth list in the output pickers offers paired devices that aren’t connected, so you can connect them from MeiSound.")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer()
+        }
+        .padding(20)
+    }
+}
+
+private struct DeviceDetail: View {
+    @EnvironmentObject var state: AppState
+    let device: AudioDevice
+    @State private var alias = ""
+
+    var body: some View {
+        ScrollView {
+        VStack(alignment: .leading, spacing: 18) {
+            HStack(spacing: 14) {
+                Image(systemName: state.symbol(for: device))
+                    .font(.system(size: 30))
+                    .frame(width: 60, height: 60)
+                    .background(RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.08)))
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(device.name).font(.headline)
+                    Text([device.hasOutput ? "Output" : nil, device.hasInput ? "Input" : nil].compactMap { $0 }.joined(separator: " and "))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Short name in the menu").font(.caption).foregroundStyle(.secondary)
+                TextField(device.name, text: $alias)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit { state.setAlias(alias, for: device) }
+                    .onChange(of: alias) { _, v in state.setAlias(v, for: device) }
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                if device.hasOutput {
+                    Toggle("Show in the menu’s output list", isOn: Binding(
+                        get: { !state.isHidden(device, output: true) },
+                        set: { state.setHidden(!$0, device, output: true) }))
+                }
+                if device.hasInput {
+                    Toggle("Show in the menu’s microphone list", isOn: Binding(
+                        get: { !state.isHidden(device, output: false) },
+                        set: { state.setHidden(!$0, device, output: false) }))
+                }
+                Text("A hidden device still shows while it is the one in use.").font(.caption).foregroundStyle(.secondary)
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Icon").font(.caption).foregroundStyle(.secondary)
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 8), count: 6), spacing: 8) {
+                    ForEach(iconChoices.filter { NSImage(systemSymbolName: $0, accessibilityDescription: nil) != nil }, id: \.self) { sym in
+                        let on = state.symbol(for: device) == sym
+                        Button { state.setSymbol(sym, for: device) } label: {
+                            Image(systemName: sym).font(.system(size: 18)).frame(maxWidth: .infinity, minHeight: 40)
+                                .background(RoundedRectangle(cornerRadius: 8).fill(on ? Color.accentColor.opacity(0.25) : Color.primary.opacity(0.06)))
+                                .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(on ? Color.accentColor : .clear))
+                        }
+                        .buttonStyle(.plain)
+                        .help(sym)
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(20)
+        }
+        .onAppear { alias = state.settings.devices[device.uid]?.alias ?? "" }
+    }
+}
+
+// MARK: Shortcuts
+
+struct ShortcutsPane: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        ScrollView {
+            LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
+                ForEach(ShortcutTarget.allCases) { t in TargetCard(target: t) }
+            }
+            .padding(16)
+            HStack {
+                Text("Swap outputs:").frame(width: 110, alignment: .trailing)
+                ShortcutField(shortcut: state.settings.swapShortcut) { s in
+                    state.settings.swapShortcut = s
+                    state.configureShortcuts()
+                }
+            }
+            .padding(.horizontal, 16)
+        }
+    }
+}
+
+private struct TargetCard: View {
+    @EnvironmentObject var state: AppState
+    let target: ShortcutTarget
+
+    var body: some View {
+        let sc = state.settings.shortcuts(for: target)
+        let keys = sc.mode == .macKeys
+        VStack(alignment: .leading, spacing: 10) {
+            Text(target.title).font(.headline)
+            if target.canUseMacKeys {
+                Picker("", selection: Binding(get: { sc.mode }, set: { m in state.setShortcut(target) { $0.mode = m } })) {
+                    Text("Mac volume keys").tag(KeyMode.macKeys)
+                    Text("Custom").tag(KeyMode.custom)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+            row("Volume Down", keys ? "F11" : nil, sc.down) { s in state.setShortcut(target) { $0.down = s } }
+            row("Volume Up", keys ? "F12" : nil, sc.up) { s in state.setShortcut(target) { $0.up = s } }
+            row("Mute", keys ? "F10" : nil, sc.mute) { s in state.setShortcut(target) { $0.mute = s } }
+            Text(note(keys)).font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(RoundedRectangle(cornerRadius: 12).fill(Color.primary.opacity(0.06)))
+    }
+
+    private func note(_ keys: Bool) -> String {
+        if !target.canUseMacKeys { return "Optional. Leave empty if you don’t need shortcuts here." }
+        if keys {
+            return target == .output1
+                ? "Uses your keyboard’s volume keys. No permission needed while output 1 is the Mac default."
+                : "MeiSound takes over the volume keys for output 2. Needs Accessibility permission."
+        }
+        return "Click a field and press a combo. Delete clears it, Esc cancels."
+    }
+
+    @ViewBuilder
+    private func row(_ label: String, _ fixed: String?, _ s: Shortcut?, set: @escaping (Shortcut?) -> Void) -> some View {
+        HStack {
+            Text(label + ":").font(.callout).frame(width: 92, alignment: .trailing)
+            if let f = fixed {
+                Text(f).frame(maxWidth: .infinity, minHeight: 28)
+                    .background(Capsule().fill(Color.primary.opacity(0.08)))
+                    .foregroundStyle(.secondary)
+            } else {
+                ShortcutField(shortcut: s, onChange: set)
+            }
+        }
+    }
+}
+
+/// Click to record a key combo; Delete clears, Esc cancels.
+struct ShortcutField: View {
+    let shortcut: Shortcut?
+    let onChange: (Shortcut?) -> Void
+    @State private var recording = false
+    @State private var monitor: Any?
+
+    var body: some View {
+        Button {
+            recording ? stop() : start()
+        } label: {
+            Text(recording ? "Press keys…" : (shortcut?.display ?? "Click to record"))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(shortcut == nil && !recording ? .secondary : .primary)
+                .frame(maxWidth: .infinity, minHeight: 28)
+                .background(Capsule().fill(Color.primary.opacity(0.1)))
+                .overlay(Capsule().strokeBorder(recording ? Color.accentColor : .clear, lineWidth: 1.5))
+        }
+        .buttonStyle(.plain)
+        .onDisappear { stop() }
+    }
+
+    private func start() {
+        recording = true
+        HotkeyManager.shared.paused = true
+        monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { e in
+            switch Int(e.keyCode) {
+            case 53: stop()                         // Esc
+            case 51, 117: onChange(nil); stop()     // Delete, Forward delete
+            default:
+                let flags = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+                let s = Shortcut(keyCode: UInt32(e.keyCode),
+                                 carbonModifiers: HotkeyManager.carbonModifiers(flags),
+                                 display: HotkeyManager.display(keyCode: e.keyCode, flags: flags, characters: e.charactersIgnoringModifiers))
+                onChange(s)
+                stop()
+            }
+            return nil
+        }
+    }
+
+    private func stop() {
+        recording = false
+        HotkeyManager.shared.paused = false
+        if let m = monitor { NSEvent.removeMonitor(m) }
+        monitor = nil
+    }
+}
+
+// MARK: General
+
+struct GeneralPane: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        Form {
+            Toggle("Launch at login", isOn: Binding(get: { state.launchAtLogin }, set: { state.setLaunchAtLogin($0) }))
+            Toggle("Show percentages", isOn: $state.settings.showPercentages)
+            Toggle("Show volume popup", isOn: Binding(get: { state.settings.showHUD }, set: { state.setShowHUD($0) }))
+            Toggle("Replace the macOS volume popup", isOn: Binding(get: { state.settings.replaceSystemHUD }, set: { state.setReplaceSystemHUD($0) }))
+                .disabled(!state.settings.showHUD || state.settings.shortcuts(for: .output1).mode != .macKeys)
+            Text("MeiSound handles the Mac volume keys for output 1 and shows its own popup instead of the macOS one. Needs Accessibility permission, and output 1 must use the Mac volume keys (Shortcuts tab).")
+                .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            Toggle("Menu bar shows output 1 device icon", isOn: $state.settings.menuBarShowsDeviceIcon)
+            Toggle("Play feedback when volume changes", isOn: $state.settings.playFeedback)
+            Picker("Volume step", selection: $state.settings.stepFraction) {
+                Text("2%").tag(Float(0.02))
+                Text("5%").tag(Float(0.05))
+                Text("1/16 (like macOS)").tag(Float(1.0 / 16.0))
+                Text("10%").tag(Float(0.1))
+            }
+            Text("Hold ⌥⇧ with the volume keys for quarter steps.").font(.caption).foregroundStyle(.secondary)
+        }
+        .formStyle(.grouped)
+        .padding()
+    }
+}
+
+// MARK: About
+
+/// Same content and layout as the standard macOS About panel MeiRadio uses: icon, name,
+/// "Version x.y.z" (no build number), and the copyright line from Info.plist.
+struct AboutPane: View {
+    private var info: [String: Any] { Bundle.main.infoDictionary ?? [:] }
+    private var name: String { info["CFBundleName"] as? String ?? "MeiSound" }
+    private var version: String { info["CFBundleShortVersionString"] as? String ?? "" }
+    private var copyright: String { info["NSHumanReadableCopyright"] as? String ?? "" }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Spacer()
+            Image(nsImage: NSApp.applicationIconImage)
+                .resizable()
+                .frame(width: 128, height: 128)
+            Text(name).font(.system(size: 20, weight: .bold))
+            if !version.isEmpty {
+                Text("Version \(version)").font(.system(size: 11)).foregroundStyle(.secondary)
+            }
+            if !copyright.isEmpty {
+                Text(copyright)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.top, 6)
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .textSelection(.enabled)
+    }
+}
