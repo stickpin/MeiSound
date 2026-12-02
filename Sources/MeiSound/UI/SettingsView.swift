@@ -246,6 +246,8 @@ struct ShortcutsPane: View {
 
     var body: some View {
         ScrollView {
+            VStack(alignment: .leading, spacing: 4) { VolumeKeyWarnings() }
+                .padding(.horizontal, 16).padding(.top, 12)
             LazyVGrid(columns: [GridItem(.flexible(), spacing: 12), GridItem(.flexible(), spacing: 12)], spacing: 12) {
                 ForEach(ShortcutTarget.allCases) { t in TargetCard(target: t) }
             }
@@ -376,6 +378,7 @@ struct GeneralPane: View {
                 .disabled(!state.settings.showHUD || state.settings.shortcuts(for: .output1).mode != .macKeys)
             Text("MeiSound handles the Mac volume keys for output 1 and shows its own popup instead of the macOS one. Needs Accessibility permission, and output 1 must use the Mac volume keys (Shortcuts tab).")
                 .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+            VolumeKeyWarnings()
             Toggle("Menu bar shows output 1 device icon", isOn: $state.settings.menuBarShowsDeviceIcon)
             Toggle("Play feedback when volume changes", isOn: $state.settings.playFeedback)
             Picker("Volume step", selection: $state.settings.stepFraction) {
@@ -388,6 +391,33 @@ struct GeneralPane: View {
         }
         .formStyle(.grouped)
         .padding()
+    }
+}
+
+/// Warnings shown while MeiSound catches the Mac volume keys: another app also catching them,
+/// or Accessibility permission missing.
+struct VolumeKeyWarnings: View {
+    @EnvironmentObject var state: AppState
+    var body: some View {
+        if state.catchesVolumeKeys {
+            if !state.volumeKeysPermitted {
+                warning("MeiSound needs Accessibility permission to catch the volume keys.", button: "Open Settings") {
+                    NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)
+                }
+            }
+            ForEach(state.keyConflicts) { app in
+                warning("\(app.name) is also using the volume keys.", button: app.bundleURL != nil ? "Open" : nil) { app.open() }
+            }
+        }
+    }
+
+    private func warning(_ text: String, button: String?, action: @escaping () -> Void) -> some View {
+        HStack(spacing: 6) {
+            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text(text).font(.caption).fixedSize(horizontal: false, vertical: true)
+            Spacer()
+            if let button { Button(button, action: action).controlSize(.small) }
+        }
     }
 }
 

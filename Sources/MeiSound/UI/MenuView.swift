@@ -7,7 +7,6 @@ struct MenuView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            header
             if let err = state.bluetoothError {
                 Text(err).font(.caption).foregroundStyle(.red)
             }
@@ -47,21 +46,6 @@ struct MenuView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private var header: some View {
-        HStack {
-            Text("MeiSound").font(.system(size: 15, weight: .semibold))
-            Spacer()
-            Button {
-                state.openSettings()
-            } label: {
-                Image(systemName: "gearshape").font(.system(size: 14))
-            }
-            .buttonStyle(.borderless)
-            .help("Settings")
-        }
-        .padding(.horizontal, 6)
-    }
-
     private var swapButton: some View {
         Button { state.swapOutputs() } label: {
             Label("Swap", systemImage: "arrow.up.arrow.down").font(.caption)
@@ -75,6 +59,13 @@ struct MenuView: View {
         HStack {
             AddFavoriteMenu()
             Spacer()
+            Button {
+                state.openSettings()
+            } label: {
+                Image(systemName: "gearshape").font(.system(size: 14))
+            }
+            .buttonStyle(.borderless)
+            .help("Settings")
         }
         .padding(.horizontal, 4)
     }

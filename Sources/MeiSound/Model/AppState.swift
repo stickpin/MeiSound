@@ -48,6 +48,11 @@ final class AppState: ObservableObject {
     @Published private(set) var pairedBluetooth: [BluetoothAudioDevice] = []
     @Published private(set) var connectingAddress: String?
     @Published var bluetoothError: String?
+    /// Other apps that also catch the Mac volume keys while MeiSound does (shown in Settings).
+    @Published var keyConflicts: [KeyTapApp] = []
+    /// False while MeiSound should catch the volume keys but has no Accessibility permission.
+    @Published var volumeKeysPermitted = true
+    private var warnedKeyConflicts: Set<String> = []
     private let bluetooth = BluetoothAudio()
     @Published var launchAtLogin: Bool = SMAppService.mainApp.status == .enabled
 
@@ -92,6 +97,12 @@ final class AppState: ObservableObject {
         }
         alertVolume = AlertVolume.get()
         mediaKeys.onKey = { [weak self] key, fine in self?.handleMediaKey(key, fine: fine) }
+        mediaKeys.onConflicts = { [weak self] apps in
+            MainActor.assumeIsolated { self?.updateKeyConflicts(apps) }
+        }
+        mediaKeys.onPermission = { [weak self] ok in
+            MainActor.assumeIsolated { if self?.volumeKeysPermitted != ok { self?.volumeKeysPermitted = ok } }
+        }
         configureShortcuts()
         bluetooth.onChange = { [weak self] in self?.refreshBluetooth() }
         bluetooth.startWatching()
@@ -609,6 +620,9 @@ final class AppState: ObservableObject {
     /// The key tap runs only when MeiSound must own the volume keys: output 2 uses them,
     /// or output 1 uses them and either its device has no hardware volume or the user wants
     /// MeiSound's popup to replace the macOS one.
+    /// Whether MeiSound is set to catch the Mac volume keys (output 1 popup replacement or output 2).
+    var catchesVolumeKeys: Bool { volumeKeyOwner != nil }
+
     private var volumeKeyOwner: ShortcutTarget? {
         if settings.shortcuts(for: .output2).mode == .macKeys { return .output2 }
         if settings.shortcuts(for: .output1).mode == .macKeys, let o1 = output1 {
@@ -629,7 +643,45 @@ final class AppState: ObservableObject {
     }
 
     private func updateMediaKeyTap() {
-        if volumeKeyOwner != nil { mediaKeys.start() } else { mediaKeys.stop() }
+        if volumeKeyOwner != nil {
+            mediaKeys.start()
+            volumeKeysPermitted = MediaKeyTap.hasPermission(prompt: false)
+        } else {
+            mediaKeys.stop()
+            updateKeyConflicts([])
+            volumeKeysPermitted = true
+        }
+    }
+
+    /// Keeps the list current and warns once per app per launch (unless the user said not to).
+    private func updateKeyConflicts(_ apps: [KeyTapApp]) {
+        if keyConflicts != apps { keyConflicts = apps }
+        guard let app = apps.first(where: { !warnedKeyConflicts.contains($0.id) && !settings.ignoredKeyConflicts.contains($0.id) })
+        else { return }
+        warnedKeyConflicts.insert(app.id)   // one alert at a time; the next check shows the next app
+        DispatchQueue.main.async { [weak self] in self?.showKeyConflictAlert(app) }
+    }
+
+    private func showKeyConflictAlert(_ app: KeyTapApp) {
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        if let icon = app.icon { alert.icon = icon }
+        alert.messageText = "Volume keys conflict with \(app.name)"
+        var info = "\(app.name) is also catching the Mac volume keys. MeiSound's volume popup may then not appear, and macOS shows its own instead."
+        if app.name.localizedCaseInsensitiveContains("BetterDisplay") {
+            info += "\n\nIn BetterDisplay's settings, turn off “Listen to native audio keys”."
+        } else {
+            info += "\n\nTurn off the volume or media key option in \(app.name)."
+        }
+        alert.informativeText = info
+        alert.addButton(withTitle: "OK")
+        if app.bundleURL != nil { alert.addButton(withTitle: "Open \(app.name)") }
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Don’t warn me about this app again"
+        NSApp.activate(ignoringOtherApps: true)
+        let response = alert.runModal()
+        if alert.suppressionButton?.state == .on { settings.ignoredKeyConflicts.insert(app.id) }
+        if response == .alertSecondButtonReturn { app.open() }
     }
 
     private func handleMediaKey(_ key: MediaKeyTap.Key, fine: Bool) {

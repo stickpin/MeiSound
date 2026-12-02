@@ -82,6 +82,9 @@ struct Settings: Codable, Equatable {
     /// Bluetooth addresses hidden from the pickers' "Bluetooth – not connected" section.
     var hiddenBluetooth: Set<String> = []
 
+    /// Apps the user chose not to be warned about again for sharing the volume keys.
+    var ignoredKeyConflicts: Set<String> = []
+
     func shortcuts(for t: ShortcutTarget) -> TargetShortcuts { shortcuts[t] ?? TargetShortcuts() }
 }
 
@@ -112,6 +115,7 @@ extension Settings {
         replaceSystemHUD = v(.replaceSystemHUD, replaceSystemHUD)
         playFeedback = v(.playFeedback, playFeedback)
         hiddenBluetooth = v(.hiddenBluetooth, hiddenBluetooth)
+        ignoredKeyConflicts = v(.ignoredKeyConflicts, ignoredKeyConflicts)
     }
 }
 
