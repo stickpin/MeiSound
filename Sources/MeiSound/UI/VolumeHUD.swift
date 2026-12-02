@@ -6,13 +6,14 @@ import SwiftUI
 /// highlighted while the popup shows), with a symbol, 16 segments and a value label.
 ///
 /// Measured from a recording of the native brightness popup (2560×1440 @2x display):
-/// 296×64 pt, corner radius ~26 pt, 10 pt below the menu bar, centred under its menu bar item.
+/// 296×64 pt, corner radius ~30 pt (almost a capsule), 10 pt below the menu bar, centred under
+/// its menu bar item, clear glass.
 @MainActor
 final class VolumeHUD {
     static let shared = VolumeHUD()
 
     static let size = NSSize(width: 296, height: 64)
-    static let cornerRadius: CGFloat = 26
+    static let cornerRadius: CGFloat = 30
     static let gapBelowMenuBar: CGFloat = 10
 
     private var panel: NSPanel?
@@ -79,6 +80,9 @@ final class VolumeHUD {
         hosting.frame = rect
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: rect)
+            // Clear glass, like the system's own popup: see-through, light blur, no tint. Regular
+            // glass adds a dark fill (the system "tinted" amount), which made it look solid.
+            glass.style = .clear
             glass.cornerRadius = Self.cornerRadius
             glass.contentView = hosting
             p.contentView = glass
@@ -178,24 +182,24 @@ private struct HUDView: View {
     private var ink: Color { scheme == .dark ? .white : .black }
     private let segments = 16
     // Layout measured from the native popup (see VolumeHUD).
-    private let barLeading: CGFloat = 48
+    private let barLeading: CGFloat = 52
     private let barTrailing: CGFloat = 32
     private let segmentGap: CGFloat = 2
-    private let segmentHeight: CGFloat = 4
+    private let segmentHeight: CGFloat = 3
 
     var body: some View {
         let level = CGFloat(model.muted ? 0 : max(0, min(1, model.level)))
         let barWidth = VolumeHUD.size.width - barLeading - barTrailing
         ZStack(alignment: .topLeading) {
             Image(systemName: model.muted ? "speaker.slash.fill" : model.symbol)
-                .font(.system(size: 20, weight: .medium))
-                .frame(width: 28, height: 28)
-                .position(x: 22, y: VolumeHUD.size.height / 2)
+                .font(.system(size: 22, weight: .regular))
+                .frame(width: 30, height: 30)
+                .position(x: 18 + 15, y: VolumeHUD.size.height / 2)
             // 16 segments; the one at the edge fills partially, so quarter steps show.
             HStack(spacing: segmentGap) {
                 ForEach(0..<segments, id: \.self) { i in
                     let fill = max(0, min(1, level * CGFloat(segments) - CGFloat(i)))
-                    Capsule().fill(ink.opacity(0.28))
+                    Capsule().fill(ink.opacity(0.2))
                         .overlay(alignment: .leading) {
                             GeometryReader { g in
                                 Capsule().fill(ink).frame(width: g.size.width * fill)
@@ -206,17 +210,42 @@ private struct HUDView: View {
             }
             .frame(width: barWidth)
             .position(x: barLeading + barWidth / 2, y: VolumeHUD.size.height / 2)
-            // Value label above the end of the fill, like the native one.
-            Text(model.muted ? "Muted" : "\(Int((level * 100).rounded()))%")
-                .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(scheme == .dark ? Color.black.opacity(0.8) : Color.white)
-                .padding(.horizontal, 7).frame(height: 15)
-                .background(Capsule().fill(ink.opacity(scheme == .dark ? 0.75 : 0.6)))
-                .fixedSize()
-                .position(x: barLeading + max(18, min(barWidth - 18, barWidth * level)), y: 15)
+            // Value label: a small pill with a pointer, above the end of the fill.
+            ValuePill(text: model.muted ? "Muted" : "\(Int((level * 100).rounded()))%", dark: scheme == .dark)
+                .position(x: barLeading + max(20, min(barWidth - 20, barWidth * level)),
+                          y: VolumeHUD.size.height / 2 - 15)
         }
         .foregroundStyle(ink)
         .frame(width: VolumeHUD.size.width, height: VolumeHUD.size.height)
         .transaction { $0.animation = nil } // values snap; no implicit animations fighting each other
+    }
+}
+
+/// "56%" pill with a little pointer underneath, light and quiet like the native one.
+private struct ValuePill: View {
+    let text: String
+    let dark: Bool
+    var body: some View {
+        let fill = dark ? Color.white.opacity(0.72) : Color.black.opacity(0.55)
+        VStack(spacing: 0) {
+            Text(text)
+                .font(.system(size: 10.5, weight: .regular).monospacedDigit())
+                .foregroundStyle(dark ? Color.black.opacity(0.7) : Color.white)
+                .padding(.horizontal, 6).frame(height: 14)
+                .background(Capsule().fill(fill))
+            Triangle().fill(fill).frame(width: 6, height: 3)
+        }
+        .fixedSize()
+    }
+}
+
+private struct Triangle: Shape {
+    func path(in r: CGRect) -> Path {
+        Path { p in
+            p.move(to: CGPoint(x: r.minX, y: r.minY))
+            p.addLine(to: CGPoint(x: r.maxX, y: r.minY))
+            p.addLine(to: CGPoint(x: r.midX, y: r.maxY))
+            p.closeSubpath()
+        }
     }
 }
