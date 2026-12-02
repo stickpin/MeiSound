@@ -68,7 +68,7 @@ final class VolumeHUD {
 
     private func makePanel() -> NSPanel {
         let rect = NSRect(origin: .zero, size: Self.size)
-        let p = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        let p = ActiveGlassPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         p.isOpaque = false
         p.backgroundColor = .clear
         p.hasShadow = true
@@ -152,6 +152,19 @@ final class VolumeHUD {
     }
 }
 
+/// Panel whose glass always renders in its active look.
+///
+/// Liquid Glass draws a flatter, more opaque "inactive" variant (no refraction, heavier blur)
+/// in windows that don't have the active appearance, i.e. any window that isn't key. The
+/// volume popup never becomes key (it must not take keyboard focus), so without this it looked
+/// like a flat grey slab. AppKit asks the window `_hasActiveAppearance`; answering yes gives the
+/// same glass as the system's own popups, which still follows the system Liquid Glass and
+/// Reduce Transparency settings. If a future macOS stops asking, this just has no effect.
+final class ActiveGlassPanel: NSPanel {
+    @objc func _hasActiveAppearance() -> Bool { true }
+    @objc func _hasActiveAppearanceIgnoringKeyFocus() -> Bool { true }
+}
+
 final class HUDModel: ObservableObject {
     @Published var symbol = "speaker.wave.2.fill"
     @Published var level: Float = 0.5
@@ -160,6 +173,9 @@ final class HUDModel: ObservableObject {
 
 private struct HUDView: View {
     @ObservedObject var model: HUDModel
+    @Environment(\.colorScheme) private var scheme
+    /// Plain white/black like Apple's popup (`.primary` on glass gets vibrancy and turns grey).
+    private var ink: Color { scheme == .dark ? .white : .black }
     private let segments = 16
     // Layout measured from the native popup (see VolumeHUD).
     private let barLeading: CGFloat = 48
@@ -179,10 +195,10 @@ private struct HUDView: View {
             HStack(spacing: segmentGap) {
                 ForEach(0..<segments, id: \.self) { i in
                     let fill = max(0, min(1, level * CGFloat(segments) - CGFloat(i)))
-                    Capsule().fill(Color.primary.opacity(0.22))
+                    Capsule().fill(ink.opacity(0.28))
                         .overlay(alignment: .leading) {
                             GeometryReader { g in
-                                Capsule().fill(Color.primary).frame(width: g.size.width * fill)
+                                Capsule().fill(ink).frame(width: g.size.width * fill)
                             }
                         }
                         .frame(height: segmentHeight)
@@ -193,13 +209,13 @@ private struct HUDView: View {
             // Value label above the end of the fill, like the native one.
             Text(model.muted ? "Muted" : "\(Int((level * 100).rounded()))%")
                 .font(.system(size: 11, weight: .semibold).monospacedDigit())
-                .foregroundStyle(Color(nsColor: .windowBackgroundColor))
+                .foregroundStyle(scheme == .dark ? Color.black.opacity(0.8) : Color.white)
                 .padding(.horizontal, 7).frame(height: 15)
-                .background(Capsule().fill(Color.primary.opacity(0.7)))
+                .background(Capsule().fill(ink.opacity(scheme == .dark ? 0.75 : 0.6)))
                 .fixedSize()
                 .position(x: barLeading + max(18, min(barWidth - 18, barWidth * level)), y: 15)
         }
-        .foregroundStyle(.primary)
+        .foregroundStyle(ink)
         .frame(width: VolumeHUD.size.width, height: VolumeHUD.size.height)
         .transaction { $0.animation = nil } // values snap; no implicit animations fighting each other
     }

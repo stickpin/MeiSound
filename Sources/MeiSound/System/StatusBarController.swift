@@ -270,6 +270,10 @@ final class PopupPanel: NSPanel {
     }
 
     override var canBecomeKey: Bool { true }
+    /// Keep the active glass look while a menu from the popup is open or another window is key
+    /// (see ActiveGlassPanel).
+    @objc func _hasActiveAppearance() -> Bool { true }
+    @objc func _hasActiveAppearanceIgnoringKeyFocus() -> Bool { true }
     override var canBecomeMain: Bool { false }
     override func cancelOperation(_ sender: Any?) { onCancel?() }
 }
