@@ -227,26 +227,29 @@ final class PopupPanel: NSPanel {
 
     init() {
         let rect = NSRect(x: 0, y: 0, width: 380, height: 200)
-        if #available(macOS 26.0, *) {
-            let glass = NSGlassEffectView(frame: rect)
-            glass.cornerRadius = StatusBarController.cornerRadius
-            let container = NSView(frame: rect)
-            glass.contentView = container
-            background = glass
-            contentContainer = container
-        } else {
-            let fx = NSVisualEffectView(frame: rect)
-            fx.material = .menu
-            fx.blendingMode = .behindWindow
-            fx.state = .active
-            fx.wantsLayer = true
-            fx.layer?.cornerRadius = StatusBarController.cornerRadius
-            fx.layer?.cornerCurve = .continuous
-            fx.layer?.masksToBounds = true
-            background = fx
-            contentContainer = fx
+        // The material menu bar windows use (as in Little Snitch, iStat Menus), not a glass view:
+        // the glass view's edge and its own shadow showed as a dark rim. The rounded shape comes
+        // from a mask image, so the window's standard shadow follows the rounded corners.
+        let fx = NSVisualEffectView(frame: rect)
+        fx.material = .menu
+        fx.blendingMode = .behindWindow
+        fx.state = .active
+        // Hidden switch for comparing looks: `defaults write com.meisound.app PopupStyle titled`
+        // gives a titled panel (window server corners, hairline and shadow); default is a
+        // borderless panel with a rounded mask.
+        let titled = UserDefaults.standard.string(forKey: "PopupStyle") == "titled"
+        if !titled { fx.maskImage = PopupPanel.roundedMask(radius: StatusBarController.cornerRadius) }
+        background = fx
+        contentContainer = fx
+        super.init(contentRect: rect,
+                   styleMask: titled ? [.titled, .fullSizeContentView, .nonactivatingPanel] : [.borderless, .nonactivatingPanel],
+                   backing: .buffered, defer: false)
+        if titled {
+            titleVisibility = .hidden
+            titlebarAppearsTransparent = true
+            titlebarSeparatorStyle = .none
+            for b in [NSWindow.ButtonType.closeButton, .miniaturizeButton, .zoomButton] { standardWindowButton(b)?.isHidden = true }
         }
-        super.init(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
@@ -270,11 +273,20 @@ final class PopupPanel: NSPanel {
     }
 
     override var canBecomeKey: Bool { true }
-    /// Keep the active glass look while a menu from the popup is open or another window is key
-    /// (see ActiveGlassPanel).
-    @objc func _hasActiveAppearance() -> Bool { true }
-    @objc func _hasActiveAppearanceIgnoringKeyFocus() -> Bool { true }
     override var canBecomeMain: Bool { false }
+
+    /// Stretchable rounded-rectangle mask for the visual effect view.
+    static func roundedMask(radius: CGFloat) -> NSImage {
+        let edge = radius * 2 + 1
+        let image = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: radius, yRadius: radius).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: radius, left: radius, bottom: radius, right: radius)
+        image.resizingMode = .stretch
+        return image
+    }
     override func cancelOperation(_ sender: Any?) { onCancel?() }
 }
 
