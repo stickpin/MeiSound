@@ -26,6 +26,8 @@ final class OutputMixer {
     private var tapCount = 0
     private var tapOffset = 0
     private var gainMap: [String: Int] = [:]
+    /// Stereo channel order the running IOProc was built with.
+    private(set) var stereoChannels: [UInt32] = [1, 2]
 
     init(outputUID: String) {
         self.outputUID = outputUID
@@ -40,7 +42,10 @@ final class OutputMixer {
 
     /// True when the set of apps (or their processes) differs from what is running now.
     func needsRebuild(for requests: [TapRequest]) -> Bool {
-        requests.map(\.key) != keys || requests.map(\.processObjects) != objectSets
+        if requests.map(\.key) != keys || requests.map(\.processObjects) != objectSets { return true }
+        // Rebuild when the device's left/right order changed (L/R swap switched).
+        let now = Devices.id(forUID: outputUID).flatMap { Devices.stereoChannels($0) } ?? [1, 2]
+        return !requests.isEmpty && now != stereoChannels
     }
 
     func apply(_ requests: [TapRequest]) {
@@ -102,9 +107,15 @@ final class OutputMixer {
         let gains = self.gains
         let count = tapCount
         let offset = tapOffset
+        // Left/right output channels, as macOS uses them for stereo on this device (MeiSound's
+        // L/R swap sets this to 2,1). Our IOProc writes raw device channels, so map them here.
+        let stereo = Devices.id(forUID: outputUID).flatMap { Devices.stereoChannels($0) } ?? [1, 2]
+        let left = Int(max(1, stereo[0])) - 1, right = Int(max(1, stereo[1])) - 1
+        stereoChannels = stereo
         var proc: AudioDeviceIOProcID?
         let ioStatus = AudioDeviceCreateIOProcIDWithBlock(&proc, agg, nil) { _, inInput, _, outOutput, _ in
-            OutputMixer.mix(input: inInput, output: outOutput, gains: gains, tapCount: count, tapOffset: offset)
+            OutputMixer.mix(input: inInput, output: outOutput, gains: gains, tapCount: count, tapOffset: offset,
+                            left: left, right: right)
         }
         guard ioStatus == noErr, let p = proc else {
             log.error("IOProc creation failed: \(ioStatus)")
@@ -142,7 +153,7 @@ final class OutputMixer {
     private static func mix(input: UnsafePointer<AudioBufferList>,
                             output: UnsafeMutablePointer<AudioBufferList>,
                             gains: UnsafeMutablePointer<Float>,
-                            tapCount: Int, tapOffset: Int) {
+                            tapCount: Int, tapOffset: Int, left: Int, right: Int) {
         let ins = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: input))
         let outs = UnsafeMutableAudioBufferListPointer(output)
 
@@ -162,12 +173,17 @@ final class OutputMixer {
                 let frames = min(oFrames, iFrames)
                 let g = gains[t]
                 if g == 0 { continue }
+                let l = left < oc ? left : 0, r = right < oc ? right : min(1, oc - 1)
                 for f in 0..<frames {
                     if ic == 1 {
                         let s = id[f] * g
-                        for c in 0..<min(oc, 2) { od[f * oc + c] += s }
+                        od[f * oc + l] += s
+                        if r != l { od[f * oc + r] += s }
                     } else {
-                        for c in 0..<min(oc, ic) { od[f * oc + c] += id[f * ic + c] * g }
+                        od[f * oc + l] += id[f * ic] * g
+                        od[f * oc + r] += id[f * ic + 1] * g
+                        // Any further channels (surround) pass straight through.
+                        if ic > 2 { for c in 2..<min(oc, ic) { od[f * oc + c] += id[f * ic + c] * g } }
                     }
                 }
             }

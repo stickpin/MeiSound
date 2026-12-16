@@ -287,7 +287,8 @@ struct OutputRow: View {
                     Button("Disconnect \(state.displayName(for: d))") { state.disconnectBluetooth(d) }
                 }
             } label: {
-                PickerLabel(caption: "Output \(which)") {
+                PickerLabel(caption: "Output \(which)" + (dev.map { state.isSwapLR($0) } == true ? "  L⇄R" : "")
+                                     + (dev.map { state.isHidden($0, output: true) } == true ? "  · hidden" : "")) {
                     if let addr = state.connectingAddress, let bt = state.bluetoothDevices.first(where: { $0.address == addr }) {
                         HStack(spacing: 4) {
                             ProgressView().controlSize(.mini)
@@ -326,7 +327,7 @@ struct InputRow: View {
                     Button { state.setInput(d) } label: { Label { Text(state.displayName(for: d)) } icon: { SymbolImage.menuItem(state.symbol(for: d)) } }
                 }
             } label: {
-                PickerLabel(caption: "Microphone") {
+                PickerLabel(caption: "Microphone" + (state.input.map { state.isHidden($0, output: false) } == true ? "  · hidden" : "")) {
                     pickerName(state.input.map { state.displayName(for: $0) } ?? "None")
                 }
             }

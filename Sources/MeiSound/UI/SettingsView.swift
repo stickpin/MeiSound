@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 import AppKit
 
 /// Settings panes share one size; the window (SettingsWindow) puts them in toolbar tabs.
@@ -29,6 +30,7 @@ private let iconChoices = [
 struct DevicesPane: View {
     @EnvironmentObject var state: AppState
     @State private var selection: String?
+    @State private var dragging: String?
 
     /// Selection keys carry the section ("out:"/"in:") so a device that is both is highlighted only where clicked.
     private var selectedUID: String? {
@@ -49,15 +51,20 @@ struct DevicesPane: View {
 
     private func row(_ d: AudioDevice, hidden: Bool, key: String) -> some View {
         let on = selection == key || (selection == nil && all.first?.uid == d.uid && key.hasPrefix("out:"))
-        return Button { selection = key } label: {
+        // A tap gesture rather than a Button: a button takes the mouse-down, so the row couldn't
+        // be dragged to reorder.
+        return HStack(spacing: 6) {
+            Image(systemName: "line.3.horizontal").font(.system(size: 10))
+                .foregroundStyle(on ? Color.white.opacity(0.7) : Color.secondary.opacity(0.6))
+                .help("Drag to reorder")
             DeviceListRow(device: d, hidden: hidden)
-                .foregroundStyle(on ? Color.white : Color.primary)
-                .padding(.horizontal, 8)
-                .frame(height: 32)
-                .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.accentColor : .clear))
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+            .foregroundStyle(on ? Color.white : Color.primary)
+            .padding(.horizontal, 8)
+            .frame(height: 32)
+            .background(RoundedRectangle(cornerRadius: 6).fill(on ? Color.accentColor : .clear))
+            .contentShape(Rectangle())
+            .onTapGesture { selection = key }
     }
 
     private func btRow(_ bt: BluetoothAudioDevice) -> some View {
@@ -82,7 +89,7 @@ struct DevicesPane: View {
 
     private var all: [AudioDevice] {
         var seen = Set<String>()
-        return (state.outputs + state.inputs).filter { seen.insert($0.uid).inserted }
+        return (state.orderedOutputs + state.orderedInputs).filter { seen.insert($0.uid).inserted }
     }
 
     var body: some View {
@@ -92,15 +99,21 @@ struct DevicesPane: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2, pinnedViews: [.sectionHeaders]) {
                     Section {
-                        ForEach(state.outputs) { d in
+                        ForEach(state.orderedOutputs) { d in
                             row(d, hidden: state.isHidden(d, output: true), key: "out:" + d.uid)
+                                .modifier(DeviceReorder(uid: d.uid, output: true, dragging: $dragging))
                         }
                     } header: { header("Outputs") }
                     Section {
-                        ForEach(state.inputs) { d in
+                        ForEach(state.orderedInputs) { d in
                             row(d, hidden: state.isHidden(d, output: false), key: "in:" + d.uid)
+                                .modifier(DeviceReorder(uid: d.uid, output: false, dragging: $dragging))
                         }
                     } header: { header("Inputs") }
+                    Text("Drag to set the order MeiSound uses when a device is hidden or unavailable.")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.horizontal, 8).padding(.top, 8)
                     if !state.pairedBluetooth.isEmpty {
                         Section {
                             ForEach(state.pairedBluetooth) { bt in
@@ -125,6 +138,44 @@ struct DevicesPane: View {
                 Text("No devices").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
         }
+    }
+}
+
+/// Drag to reorder devices within their own list (outputs or inputs).
+private struct DeviceReorder: ViewModifier {
+    @EnvironmentObject var state: AppState
+    let uid: String
+    let output: Bool
+    @Binding var dragging: String?
+
+    func body(content: Content) -> some View {
+        content
+            .opacity(dragging == key ? 0.4 : 1)
+            .onDrag {
+                dragging = key
+                return NSItemProvider(object: key as NSString)
+            }
+            .onDrop(of: [.text], delegate: Drop(target: uid, output: output, key: key, state: state, dragging: $dragging))
+    }
+
+    private var key: String { (output ? "out:" : "in:") + uid }
+
+    struct Drop: DropDelegate {
+        let target: String
+        let output: Bool
+        let key: String
+        let state: AppState
+        @Binding var dragging: String?
+
+        func dropEntered(info: DropInfo) {
+            let prefix = output ? "out:" : "in:"
+            guard let d = dragging, d != key, d.hasPrefix(prefix) else { return }
+            withAnimation(.easeInOut(duration: 0.15)) {
+                state.moveDevice(String(d.dropFirst(prefix.count)), before: target, output: output)
+            }
+        }
+        func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+        func performDrop(info: DropInfo) -> Bool { dragging = nil; return true }
     }
 }
 
@@ -208,13 +259,22 @@ private struct DeviceDetail: View {
                     Toggle("Show in the menu’s output list", isOn: Binding(
                         get: { !state.isHidden(device, output: true) },
                         set: { state.setHidden(!$0, device, output: true) }))
+                    if state.canSwapLR(device) {
+                        Toggle("Swap left and right channels", isOn: Binding(
+                            get: { state.isSwapLR(device) },
+                            set: { state.setSwapLR($0, for: device) }))
+                    }
                 }
                 if device.hasInput {
                     Toggle("Show in the menu’s microphone list", isOn: Binding(
                         get: { !state.isHidden(device, output: false) },
                         set: { state.setHidden(!$0, device, output: false) }))
                 }
-                Text("A hidden device still shows while it is the one in use.").font(.caption).foregroundStyle(.secondary)
+                Text("Hiding the device in use switches to the next visible one in your order. With no visible device left, output 1 and the microphone stay as they are and output 2 is None.").font(.caption).foregroundStyle(.secondary)
+                if device.hasOutput && state.canSwapLR(device) {
+                    Text("Swapping left and right applies to every app on this device, like “Configure Speakers” in Audio MIDI Setup.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
             VStack(alignment: .leading, spacing: 8) {
                 Text("Icon").font(.caption).foregroundStyle(.secondary)

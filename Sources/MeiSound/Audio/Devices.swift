@@ -62,6 +62,23 @@ enum Devices {
         return list.reduce(0) { $0 + Int($1.mNumberChannels) }
     }
 
+    /// Output channels (1-based) macOS uses for stereo left/right, as set in Audio MIDI Setup's
+    /// "Configure Speakers". nil if the device doesn't have the property.
+    static func stereoChannels(_ id: AudioObjectID) -> [UInt32]? {
+        let addr = AO.address(kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeOutput)
+        guard AO.has(id, addr) else { return nil }
+        let ch = AO.getArray(id, addr, of: UInt32.self)
+        return ch.count == 2 ? ch : nil
+    }
+
+    @discardableResult
+    static func setStereoChannels(_ id: AudioObjectID, _ ch: [UInt32]) -> Bool {
+        var addr = AO.address(kAudioDevicePropertyPreferredChannelsForStereo, kAudioObjectPropertyScopeOutput)
+        guard AO.settable(id, addr), ch.count == 2 else { return false }
+        var v = ch
+        return AudioObjectSetPropertyData(id, &addr, 0, nil, UInt32(MemoryLayout<UInt32>.size * 2), &v) == noErr
+    }
+
     static func streamCount(_ id: AudioObjectID, _ scope: Scope) -> Int {
         AO.getArray(id, AO.address(kAudioDevicePropertyStreams, scope.value), of: AudioStreamID.self).count
     }

@@ -138,16 +138,60 @@ final class AppState: ObservableObject {
         let di = Devices.defaultInput()
         input = inputs.first { $0.id == di }
 
+        // Keep every known device in the preferred order (new ones go to the end; disconnected
+        // ones keep their place).
+        let newOut = outputs.map(\.uid).filter { !settings.outputOrder.contains($0) }
+        if !newOut.isEmpty { settings.outputOrder += newOut }
+        let newIn = inputs.map(\.uid).filter { !settings.inputOrder.contains($0) }
+        if !newIn.isEmpty { settings.inputOrder += newIn }
+
         if settings.output2UID == nil {
-            settings.output2UID = outputs.first { $0.id != d1 && !settings.hiddenOutputs.contains($0.uid) }?.uid
+            settings.output2UID = orderedOutputs.first { $0.id != d1 && !settings.hiddenOutputs.contains($0.uid) }?.uid
         }
         output2 = outputs.first { $0.uid == settings.output2UID && $0.id != d1 }
 
+        scheduleAvoidHidden()
         applySystemSoundsRoute()
+        applyChannelSwaps()
         readLevels()
         listenToVolumes()
         applyRouting()
         updateMediaKeyTap()
+    }
+
+    // MARK: Left/right swap
+
+    /// Can this output's left and right be swapped (stereo, with a settable channel order)?
+    func canSwapLR(_ d: AudioDevice) -> Bool {
+        d.hasOutput && Devices.channelCount(d.id, .output) >= 2 && Devices.stereoChannels(d.id) != nil
+    }
+
+    func isSwapLR(_ d: AudioDevice) -> Bool { settings.devices[d.uid]?.swapLR == true }
+
+    func setSwapLR(_ on: Bool, for d: AudioDevice) {
+        var look = settings.devices[d.uid] ?? DeviceLook()
+        if on {
+            if look.originalStereo == nil, let cur = Devices.stereoChannels(d.id), cur != [2, 1] { look.originalStereo = cur }
+            look.swapLR = true
+        } else {
+            Devices.setStereoChannels(d.id, look.originalStereo ?? [1, 2])
+            look.swapLR = nil
+            look.originalStereo = nil
+        }
+        settings.devices[d.uid] = look
+        applyChannelSwaps()
+        applyRouting()   // routed audio follows the new channel order
+    }
+
+    /// Sets the swapped order on every connected output that should have it (again after a
+    /// reconnect or restart, as devices can reset it). Same setting as Audio MIDI Setup's
+    /// "Configure Speakers", so it applies to every app, routed by MeiSound or not.
+    private func applyChannelSwaps() {
+        for d in outputs where isSwapLR(d) {
+            guard let cur = Devices.stereoChannels(d.id), cur.count == 2 else { continue }
+            let swapped = cur[0] < cur[1] ? [cur[1], cur[0]] : cur
+            if cur != swapped { Devices.setStereoChannels(d.id, swapped) }
+        }
     }
 
     private func listenToVolumes() {
@@ -279,11 +323,77 @@ final class AppState: ObservableObject {
     // MARK: Hidden devices
 
     /// Devices offered in the menu's pickers. A hidden device that is currently selected still shows.
+    /// Devices in the user's preferred order.
+    var orderedOutputs: [AudioDevice] { ordered(outputs, by: settings.outputOrder) }
+    var orderedInputs: [AudioDevice] { ordered(inputs, by: settings.inputOrder) }
+
+    private func ordered(_ list: [AudioDevice], by order: [String]) -> [AudioDevice] {
+        let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
+        return list.enumerated().sorted {
+            (rank[$0.element.uid] ?? Int.max, $0.offset) < (rank[$1.element.uid] ?? Int.max, $1.offset)
+        }.map(\.element)
+    }
+
+    /// Moves a device in the preferred order (drag in Settings › Devices).
+    func moveDevice(_ uid: String, before target: String, output: Bool) {
+        var order = output ? settings.outputOrder : settings.inputOrder
+        guard uid != target, let from = order.firstIndex(of: uid) else { return }
+        order.remove(at: from)
+        order.insert(uid, at: order.firstIndex(of: target) ?? order.count)
+        if output { settings.outputOrder = order } else { settings.inputOrder = order }
+    }
+
     var visibleOutputs: [AudioDevice] {
-        outputs.filter { !settings.hiddenOutputs.contains($0.uid) || $0.id == output1?.id || $0.id == output2?.id }
+        orderedOutputs.filter { !settings.hiddenOutputs.contains($0.uid) || $0.id == output1?.id || $0.id == output2?.id }
     }
     var visibleInputs: [AudioDevice] {
-        inputs.filter { !settings.hiddenInputs.contains($0.uid) || $0.id == input?.id }
+        orderedInputs.filter { !settings.hiddenInputs.contains($0.uid) || $0.id == input?.id }
+    }
+
+    // MARK: Hidden devices in use
+
+    private var avoidHiddenWork: DispatchWorkItem?
+
+    /// Debounced: device changes come in bursts (and our own switches cause reloads too).
+    private func scheduleAvoidHidden() {
+        avoidHiddenWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated { self?.avoidHiddenDevices() }
+        }
+        avoidHiddenWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: work)
+    }
+
+    /// If a hidden device is in use (hidden by the user, or macOS switched to it), switch to the
+    /// first visible one in the preferred order. Never switches to a hidden device, so it can't
+    /// loop; with nothing visible it leaves things as they are (output 2 becomes None).
+    private func avoidHiddenDevices() {
+        let hiddenOut = settings.hiddenOutputs
+        func visibleOutput(excluding ids: [AudioObjectID?]) -> AudioDevice? {
+            orderedOutputs.first { !hiddenOut.contains($0.uid) && !ids.contains($0.id) }
+        }
+        var changed = false
+        if let o1 = output1, hiddenOut.contains(o1.uid) {
+            if let next = visibleOutput(excluding: [o1.id, output2?.id]) {
+                Devices.setDefaultOutput(next.id)
+                changed = true
+            } else if let o2 = output2, !hiddenOut.contains(o2.uid) {
+                // Only output 2's device is visible: it becomes output 1, output 2 becomes None.
+                settings.output2UID = nil
+                Devices.setDefaultOutput(o2.id)
+                changed = true
+            }
+        }
+        if let o2 = output2, hiddenOut.contains(o2.uid) {
+            settings.output2UID = visibleOutput(excluding: [o2.id, output1?.id])?.uid
+            changed = true
+        }
+        if let i = input, settings.hiddenInputs.contains(i.uid),
+           let next = orderedInputs.first(where: { !settings.hiddenInputs.contains($0.uid) && $0.id != i.id }) {
+            Devices.setDefaultInput(next.id)
+            changed = true
+        }
+        if changed { reloadDevices() }
     }
     func isHidden(_ d: AudioDevice, output: Bool) -> Bool {
         output ? settings.hiddenOutputs.contains(d.uid) : settings.hiddenInputs.contains(d.uid)
@@ -294,6 +404,7 @@ final class AppState: ObservableObject {
         } else {
             if hidden { settings.hiddenInputs.insert(d.uid) } else { settings.hiddenInputs.remove(d.uid) }
         }
+        if hidden { avoidHiddenDevices() }
     }
 
     func swapOutputs() {

@@ -47,6 +47,10 @@ enum ShortcutTarget: String, Codable, CaseIterable, Identifiable {
 struct DeviceLook: Codable, Equatable {
     var symbol: String?
     var alias: String?
+    /// Swap left and right channels on this output device.
+    var swapLR: Bool?
+    /// The device's stereo channels before MeiSound swapped them, restored when switched off.
+    var originalStereo: [UInt32]?
 }
 
 struct Settings: Codable, Equatable {
@@ -75,6 +79,10 @@ struct Settings: Codable, Equatable {
     /// Devices hidden from the menu's pickers, keyed by device UID (separate lists, since one device can be both).
     var hiddenOutputs: Set<String> = []
     var hiddenInputs: Set<String> = []
+    /// Preferred device order (UIDs), set by dragging in Settings › Devices. Used to pick the
+    /// next device when the one in use is hidden.
+    var outputOrder: [String] = []
+    var inputOrder: [String] = []
     /// Take over the Mac volume keys for output 1 so MeiSound's popup replaces the macOS one.
     var replaceSystemHUD = false
     /// Play a short click on the changed output when MeiSound changes its volume.
@@ -112,6 +120,8 @@ extension Settings {
         stepFraction = v(.stepFraction, stepFraction)
         hiddenOutputs = v(.hiddenOutputs, hiddenOutputs)
         hiddenInputs = v(.hiddenInputs, hiddenInputs)
+        outputOrder = v(.outputOrder, outputOrder)
+        inputOrder = v(.inputOrder, inputOrder)
         replaceSystemHUD = v(.replaceSystemHUD, replaceSystemHUD)
         playFeedback = v(.playFeedback, playFeedback)
         hiddenBluetooth = v(.hiddenBluetooth, hiddenBluetooth)
