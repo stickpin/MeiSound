@@ -362,7 +362,7 @@ struct SystemSoundsRow: View {
         Divider()
         ForEach(state.visibleOutputs) { d in
             CheckItem(title: state.displayName(for: d), symbol: state.symbol(for: d),
-                      checked: pinned && state.settings.systemSoundsUID == d.uid) { state.setSystemSoundsDevice(d) }
+                      checked: pinned && state.settings.systemSoundsUID == d.key) { state.setSystemSoundsDevice(d) }
         }
     }
 

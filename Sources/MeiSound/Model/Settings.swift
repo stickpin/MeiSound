@@ -56,6 +56,8 @@ struct DeviceLook: Codable, Equatable {
 struct Settings: Codable, Equatable {
     var favorites: [String] = []
     var apps: [String: AppSetting] = [:]
+    /// Device keys (`AudioDevice.key`) are used everywhere below; some names still say UID so that
+    /// older settings files load.
     var output2UID: String?
     var output2Enabled = true
     var systemSoundsRoute: Route = .one
@@ -138,9 +140,37 @@ enum SettingsStore {
     }
 
     static func load() -> Settings {
-        guard let data = try? Data(contentsOf: url),
-              let s = try? JSONDecoder().decode(Settings.self, from: data) else { return Settings() }
-        return s
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return Settings() }
+        if let s = read(url) {
+            rotateBackups()
+            return s
+        }
+        // Never start empty over a file that can't be read: the next save would replace it.
+        let stamp = Int(Date().timeIntervalSince1970)
+        let broken = url.deletingLastPathComponent().appendingPathComponent("settings.broken-\(stamp).json")
+        try? fm.copyItem(at: url, to: broken)
+        NSLog("MeiSound: settings.json can't be read; kept as \(broken.lastPathComponent), using the backup")
+        return (1...backupCount).lazy.compactMap { read(backup($0)) }.first ?? Settings()
+    }
+
+    private static let backupCount = 3
+    private static func backup(_ n: Int) -> URL {
+        url.deletingLastPathComponent().appendingPathComponent("settings.backup-\(n).json")
+    }
+    private static func read(_ u: URL) -> Settings? {
+        (try? Data(contentsOf: u)).flatMap { try? JSONDecoder().decode(Settings.self, from: $0) }
+    }
+
+    /// Keeps the last few versions, one per launch that found changes. 1 is the newest.
+    private static func rotateBackups() {
+        let fm = FileManager.default
+        guard let now = try? Data(contentsOf: url), now != (try? Data(contentsOf: backup(1))) else { return }
+        for n in stride(from: backupCount, to: 1, by: -1) where fm.fileExists(atPath: backup(n - 1).path) {
+            try? fm.removeItem(at: backup(n))
+            try? fm.moveItem(at: backup(n - 1), to: backup(n))
+        }
+        try? now.write(to: backup(1), options: .atomic)
     }
 
     private static let saveQueue = DispatchQueue(label: "MeiSound.SettingsSave", qos: .utility)

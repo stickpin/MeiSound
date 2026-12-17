@@ -138,17 +138,23 @@ final class AppState: ObservableObject {
         let di = Devices.defaultInput()
         input = inputs.first { $0.id == di }
 
+        // Settings saved under a port-dependent UID move to the device's stable key.
+        var adopted = settings
+        all.forEach { adopted.adoptOldUIDs(for: $0) }
+        if adopted != settings { settings = adopted }
+        retryMissingSerials(all)
+
         // Keep every known device in the preferred order (new ones go to the end; disconnected
         // ones keep their place).
-        let newOut = outputs.map(\.uid).filter { !settings.outputOrder.contains($0) }
+        let newOut = outputs.map(\.key).filter { !settings.outputOrder.contains($0) }
         if !newOut.isEmpty { settings.outputOrder += newOut }
-        let newIn = inputs.map(\.uid).filter { !settings.inputOrder.contains($0) }
+        let newIn = inputs.map(\.key).filter { !settings.inputOrder.contains($0) }
         if !newIn.isEmpty { settings.inputOrder += newIn }
 
         if settings.output2UID == nil {
-            settings.output2UID = orderedOutputs.first { $0.id != d1 && !settings.hiddenOutputs.contains($0.uid) }?.uid
+            settings.output2UID = orderedOutputs.first { $0.id != d1 && !settings.hiddenOutputs.contains($0.key) }?.key
         }
-        output2 = outputs.first { $0.uid == settings.output2UID && $0.id != d1 }
+        output2 = outputs.first { $0.key == settings.output2UID && $0.id != d1 }
 
         scheduleAvoidHidden()
         applySystemSoundsRoute()
@@ -159,6 +165,21 @@ final class AppState: ObservableObject {
         updateMediaKeyTap()
     }
 
+    private var serialRetries = 0
+    private var serialRetryUIDs: Set<String> = []
+
+    /// A monitor's audio device can show up a moment before its serial does. Look again a few
+    /// times, then accept that this monitor (or adapter) doesn't report one.
+    private func retryMissingSerials(_ all: [AudioDevice]) {
+        let missing = Set(all.filter { DeviceIdentity.isDisplay($0.transport) && $0.serial == nil }.map(\.uid))
+        if missing != serialRetryUIDs { serialRetryUIDs = missing; serialRetries = 0 }
+        guard !missing.isEmpty, serialRetries < 3 else { return }
+        serialRetries += 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) { [weak self] in
+            MainActor.assumeIsolated { self?.reloadDevices() }
+        }
+    }
+
     // MARK: Left/right swap
 
     /// Can this output's left and right be swapped (stereo, with a settable channel order)?
@@ -166,10 +187,10 @@ final class AppState: ObservableObject {
         d.hasOutput && Devices.channelCount(d.id, .output) >= 2 && Devices.stereoChannels(d.id) != nil
     }
 
-    func isSwapLR(_ d: AudioDevice) -> Bool { settings.devices[d.uid]?.swapLR == true }
+    func isSwapLR(_ d: AudioDevice) -> Bool { settings.devices[d.key]?.swapLR == true }
 
     func setSwapLR(_ on: Bool, for d: AudioDevice) {
-        var look = settings.devices[d.uid] ?? DeviceLook()
+        var look = settings.devices[d.key] ?? DeviceLook()
         if on {
             if look.originalStereo == nil, let cur = Devices.stereoChannels(d.id), cur != [2, 1] { look.originalStereo = cur }
             look.swapLR = true
@@ -178,7 +199,7 @@ final class AppState: ObservableObject {
             look.swapLR = nil
             look.originalStereo = nil
         }
-        settings.devices[d.uid] = look
+        settings.devices[d.key] = look
         applyChannelSwaps()
         applyRouting()   // routed audio follows the new channel order
     }
@@ -229,7 +250,7 @@ final class AppState: ObservableObject {
     }
 
     private func level(of d: AudioDevice) -> Float {
-        hasHW(d) ? Devices.volume(d.id, .output) : (settings.softVolume[d.uid] ?? 1)
+        hasHW(d) ? Devices.volume(d.id, .output) : (settings.softVolume[d.key] ?? 1)
     }
 
     private func externalVolumeChange(_ which: Int) {
@@ -247,7 +268,7 @@ final class AppState: ObservableObject {
     // MARK: Output and input controls
 
     func setOutput1(_ d: AudioDevice) {
-        if d.uid == settings.output2UID { settings.output2UID = output1?.uid }
+        if d.key == settings.output2UID { settings.output2UID = output1?.key }
         Devices.setDefaultOutput(d.id)
     }
 
@@ -255,7 +276,7 @@ final class AppState: ObservableObject {
         if d.id == output1?.id, let old2 = output2 {
             Devices.setDefaultOutput(old2.id)
         }
-        settings.output2UID = d.uid
+        settings.output2UID = d.key
         reloadDevices()
     }
 
@@ -330,7 +351,7 @@ final class AppState: ObservableObject {
     private func ordered(_ list: [AudioDevice], by order: [String]) -> [AudioDevice] {
         let rank = Dictionary(order.enumerated().map { ($1, $0) }, uniquingKeysWith: { a, _ in a })
         return list.enumerated().sorted {
-            (rank[$0.element.uid] ?? Int.max, $0.offset) < (rank[$1.element.uid] ?? Int.max, $1.offset)
+            (rank[$0.element.key] ?? Int.max, $0.offset) < (rank[$1.element.key] ?? Int.max, $1.offset)
         }.map(\.element)
     }
 
@@ -344,10 +365,10 @@ final class AppState: ObservableObject {
     }
 
     var visibleOutputs: [AudioDevice] {
-        orderedOutputs.filter { !settings.hiddenOutputs.contains($0.uid) || $0.id == output1?.id || $0.id == output2?.id }
+        orderedOutputs.filter { !settings.hiddenOutputs.contains($0.key) || $0.id == output1?.id || $0.id == output2?.id }
     }
     var visibleInputs: [AudioDevice] {
-        orderedInputs.filter { !settings.hiddenInputs.contains($0.uid) || $0.id == input?.id }
+        orderedInputs.filter { !settings.hiddenInputs.contains($0.key) || $0.id == input?.id }
     }
 
     // MARK: Hidden devices in use
@@ -370,46 +391,46 @@ final class AppState: ObservableObject {
     private func avoidHiddenDevices() {
         let hiddenOut = settings.hiddenOutputs
         func visibleOutput(excluding ids: [AudioObjectID?]) -> AudioDevice? {
-            orderedOutputs.first { !hiddenOut.contains($0.uid) && !ids.contains($0.id) }
+            orderedOutputs.first { !hiddenOut.contains($0.key) && !ids.contains($0.id) }
         }
         var changed = false
-        if let o1 = output1, hiddenOut.contains(o1.uid) {
+        if let o1 = output1, hiddenOut.contains(o1.key) {
             if let next = visibleOutput(excluding: [o1.id, output2?.id]) {
                 Devices.setDefaultOutput(next.id)
                 changed = true
-            } else if let o2 = output2, !hiddenOut.contains(o2.uid) {
+            } else if let o2 = output2, !hiddenOut.contains(o2.key) {
                 // Only output 2's device is visible: it becomes output 1, output 2 becomes None.
                 settings.output2UID = nil
                 Devices.setDefaultOutput(o2.id)
                 changed = true
             }
         }
-        if let o2 = output2, hiddenOut.contains(o2.uid) {
-            settings.output2UID = visibleOutput(excluding: [o2.id, output1?.id])?.uid
+        if let o2 = output2, hiddenOut.contains(o2.key) {
+            settings.output2UID = visibleOutput(excluding: [o2.id, output1?.id])?.key
             changed = true
         }
-        if let i = input, settings.hiddenInputs.contains(i.uid),
-           let next = orderedInputs.first(where: { !settings.hiddenInputs.contains($0.uid) && $0.id != i.id }) {
+        if let i = input, settings.hiddenInputs.contains(i.key),
+           let next = orderedInputs.first(where: { !settings.hiddenInputs.contains($0.key) && $0.id != i.id }) {
             Devices.setDefaultInput(next.id)
             changed = true
         }
         if changed { reloadDevices() }
     }
     func isHidden(_ d: AudioDevice, output: Bool) -> Bool {
-        output ? settings.hiddenOutputs.contains(d.uid) : settings.hiddenInputs.contains(d.uid)
+        output ? settings.hiddenOutputs.contains(d.key) : settings.hiddenInputs.contains(d.key)
     }
     func setHidden(_ hidden: Bool, _ d: AudioDevice, output: Bool) {
         if output {
-            if hidden { settings.hiddenOutputs.insert(d.uid) } else { settings.hiddenOutputs.remove(d.uid) }
+            if hidden { settings.hiddenOutputs.insert(d.key) } else { settings.hiddenOutputs.remove(d.key) }
         } else {
-            if hidden { settings.hiddenInputs.insert(d.uid) } else { settings.hiddenInputs.remove(d.uid) }
+            if hidden { settings.hiddenInputs.insert(d.key) } else { settings.hiddenInputs.remove(d.key) }
         }
         if hidden { avoidHiddenDevices() }
     }
 
     func swapOutputs() {
         guard let o1 = output1, let o2 = output2 else { return }
-        settings.output2UID = o1.uid
+        settings.output2UID = o1.key
         Devices.setDefaultOutput(o2.id)
     }
 
@@ -432,7 +453,7 @@ final class AppState: ObservableObject {
                 if shouldMute && !isMuted { Devices.setMuted(id, .output, true) }
             }
         } else {
-            settings.softVolume[d.uid] = v
+            settings.softVolume[d.key] = v
         }
         if which == 2, !settings.output2Enabled, v > 0 { settings.output2Enabled = true }
         // Show what was asked for right away (the device catches up on deviceQueue);
@@ -463,7 +484,7 @@ final class AppState: ObservableObject {
         // The click's loudness reflects the changed output's new level. If it plays on that same
         // device, the device volume already does that; software-volume targets scale by their level.
         let changed = which == 1 ? output1 : output2
-        let targetLevel: Float = hasHW(target) ? 1 : (settings.softVolume[target.uid] ?? 1)
+        let targetLevel: Float = hasHW(target) ? 1 : (settings.softVolume[target.key] ?? 1)
         let gain: Float = target.id == changed?.id ? (hasHW(target) ? 1 : vol) : vol * targetLevel
         VolumeFeedback.shared.play(onDeviceUID: target.uid, volume: gain)
     }
@@ -526,14 +547,14 @@ final class AppState: ObservableObject {
 
     /// Pins system sounds to one device; nil goes back to following the route (output 1 or 2).
     func setSystemSoundsDevice(_ d: AudioDevice?) {
-        settings.systemSoundsUID = d?.uid
+        settings.systemSoundsUID = d?.key
         applySystemSoundsRoute()
     }
 
     /// The device system sounds actually play on. A pinned device that is disconnected falls back to output 1.
     var systemSoundsDevice: AudioDevice? {
         if let uid = settings.systemSoundsUID {
-            return outputs.first { $0.uid == uid } ?? output1
+            return outputs.first { $0.key == uid } ?? output1
         }
         return settings.systemSoundsRoute == .two ? (output2 ?? output1) : output1
     }
@@ -541,7 +562,7 @@ final class AppState: ObservableObject {
     /// True while system sounds are pinned to a connected device of their own.
     var systemSoundsPinned: Bool {
         guard let uid = settings.systemSoundsUID else { return false }
-        return outputs.contains { $0.uid == uid }
+        return outputs.contains { $0.key == uid }
     }
 
     private func applySystemSoundsRoute() {
@@ -557,13 +578,13 @@ final class AppState: ObservableObject {
 
     // MARK: Device looks
 
-    func symbol(for d: AudioDevice) -> String { settings.devices[d.uid]?.symbol ?? d.defaultSymbol }
+    func symbol(for d: AudioDevice) -> String { settings.devices[d.key]?.symbol ?? d.defaultSymbol }
     func displayName(for d: AudioDevice) -> String {
-        let a = settings.devices[d.uid]?.alias ?? ""
+        let a = settings.devices[d.key]?.alias ?? ""
         return a.isEmpty ? d.name : a
     }
-    func setSymbol(_ s: String, for d: AudioDevice) { settings.devices[d.uid, default: DeviceLook()].symbol = s }
-    func setAlias(_ a: String, for d: AudioDevice) { settings.devices[d.uid, default: DeviceLook()].alias = a }
+    func setSymbol(_ s: String, for d: AudioDevice) { settings.devices[d.key, default: DeviceLook()].symbol = s }
+    func setAlias(_ a: String, for d: AudioDevice) { settings.devices[d.key, default: DeviceLook()].alias = a }
 
     var menuBarSymbol: String {
         if output1Muted || output1Volume <= 0.001 { return "speaker.slash.fill" }
@@ -648,7 +669,7 @@ final class AppState: ObservableObject {
         guard let o1 = output1 else { engine.stopAll(); return }
         let o2 = output2
         let o2On = settings.output2Enabled
-        let soft1: Float = hasHW(o1) ? 1 : (settings.softVolume[o1.uid] ?? 1)
+        let soft1: Float = hasHW(o1) ? 1 : (settings.softVolume[o1.key] ?? 1)
         // Everything on output 2 comes through our taps, so 0% (or a muted device) also
         // zeroes the tap gain. That keeps it silent even on devices without a working mute.
         let soft2: Float = o2.map { d in
@@ -657,7 +678,7 @@ final class AppState: ObservableObject {
                 // instead of reading the device on every step.
                 return (output2Volume <= 0.0001 || output2DeviceMuted) ? 0 : 1
             }
-            return settings.softVolume[d.uid] ?? 1
+            return settings.softVolume[d.key] ?? 1
         } ?? 1
 
         var plan: [String: [TapRequest]] = [o1.uid: []]

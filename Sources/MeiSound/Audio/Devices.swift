@@ -4,7 +4,12 @@ import Foundation
 
 struct AudioDevice: Identifiable, Hashable {
     let id: AudioObjectID
+    /// Core Audio's ID; for some devices it changes with the port (see DeviceIdentity).
     let uid: String
+    /// What settings are saved under; stays the same on any port.
+    let key: String
+    /// Monitors only.
+    let serial: String?
     let name: String
     let hasOutput: Bool
     let hasInput: Bool
@@ -37,17 +42,29 @@ enum Scope {
 enum Devices {
     static func all() -> [AudioDevice] {
         let ids = AO.getArray(AO.system, AO.address(kAudioHardwarePropertyDevices), of: AudioObjectID.self)
-        return ids.compactMap { id in
+        let found: [AudioDevice] = ids.compactMap { id in
             guard let uid = AO.getString(id, AO.address(kAudioDevicePropertyDeviceUID)) else { return nil }
             // Skip our own private aggregates and other hidden devices.
             if uid.hasPrefix("MeiSound-") { return nil }
             let name = AO.getString(id, AO.address(kAudioObjectPropertyName)) ?? uid
             let transport: UInt32 = AO.get(id, AO.address(kAudioDevicePropertyTransportType), default: 0)
             if transport == kAudioDeviceTransportTypeAggregate && name.hasPrefix("CADefaultDeviceAggregate") { return nil }
-            return AudioDevice(id: id, uid: uid, name: name,
+            return AudioDevice(id: id, uid: uid, key: uid, serial: nil, name: name,
                                hasOutput: channelCount(id, .output) > 0,
                                hasInput: channelCount(id, .input) > 0,
                                transport: transport)
+        }
+        let serials = found.contains { DeviceIdentity.isDisplay($0.transport) } ? DeviceIdentity.displaySerialsByUID() : [:]
+        let identities = DeviceIdentity.unique(found.map { d in
+            (d.uid, DeviceIdentity.identity(uid: d.uid, transport: d.transport,
+                                            modelUID: AO.getString(d.id, AO.address(kAudioDevicePropertyModelUID)),
+                                            usbSerial: AO.getString(d.id, AO.address(kAudioObjectPropertySerialNumber)),
+                                            displaySerials: serials))
+        })
+        return found.map { d in
+            let i = identities[d.uid] ?? .init(key: d.uid)
+            return AudioDevice(id: d.id, uid: d.uid, key: i.key, serial: i.serial, name: d.name,
+                               hasOutput: d.hasOutput, hasInput: d.hasInput, transport: d.transport)
         }
     }
 
@@ -84,7 +101,8 @@ enum Devices {
     }
 
     static func id(forUID uid: String) -> AudioObjectID? {
-        all().first { $0.uid == uid }?.id
+        AO.getArray(AO.system, AO.address(kAudioHardwarePropertyDevices), of: AudioObjectID.self)
+            .first { AO.getString($0, AO.address(kAudioDevicePropertyDeviceUID)) == uid }
     }
 
     // MARK: Defaults

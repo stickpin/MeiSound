@@ -50,7 +50,7 @@ struct DevicesPane: View {
     }
 
     private func row(_ d: AudioDevice, hidden: Bool, key: String) -> some View {
-        let on = selection == key || (selection == nil && all.first?.uid == d.uid && key.hasPrefix("out:"))
+        let on = selection == key || (selection == nil && all.first?.key == d.key && key.hasPrefix("out:"))
         // A tap gesture rather than a Button: a button takes the mouse-down, so the row couldn't
         // be dragged to reorder.
         return HStack(spacing: 6) {
@@ -89,7 +89,7 @@ struct DevicesPane: View {
 
     private var all: [AudioDevice] {
         var seen = Set<String>()
-        return (state.orderedOutputs + state.orderedInputs).filter { seen.insert($0.uid).inserted }
+        return (state.orderedOutputs + state.orderedInputs).filter { seen.insert($0.key).inserted }
     }
 
     var body: some View {
@@ -99,15 +99,15 @@ struct DevicesPane: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 2, pinnedViews: [.sectionHeaders]) {
                     Section {
-                        ForEach(state.orderedOutputs) { d in
-                            row(d, hidden: state.isHidden(d, output: true), key: "out:" + d.uid)
-                                .modifier(DeviceReorder(uid: d.uid, output: true, dragging: $dragging))
+                        ForEach(state.orderedOutputs, id: \.outputRowID) { d in
+                            row(d, hidden: state.isHidden(d, output: true), key: "out:" + d.key)
+                                .modifier(DeviceReorder(uid: d.key, output: true, dragging: $dragging))
                         }
                     } header: { header("Outputs") }
                     Section {
-                        ForEach(state.orderedInputs) { d in
-                            row(d, hidden: state.isHidden(d, output: false), key: "in:" + d.uid)
-                                .modifier(DeviceReorder(uid: d.uid, output: false, dragging: $dragging))
+                        ForEach(state.orderedInputs, id: \.inputRowID) { d in
+                            row(d, hidden: state.isHidden(d, output: false), key: "in:" + d.key)
+                                .modifier(DeviceReorder(uid: d.key, output: false, dragging: $dragging))
                         }
                     } header: { header("Inputs") }
                     Text("Drag to set the order MeiSound uses when a device is hidden or unavailable.")
@@ -132,8 +132,8 @@ struct DevicesPane: View {
 
             if let s = selection, s.hasPrefix("bt:"), let bt = state.pairedBluetooth.first(where: { "bt:" + $0.address == s }) {
                 BluetoothDetail(device: bt).id(bt.address)
-            } else if let uid = selectedUID ?? all.first?.uid, let d = all.first(where: { $0.uid == uid }) {
-                DeviceDetail(device: d).id(d.uid)
+            } else if let uid = selectedUID ?? all.first?.key, let d = all.first(where: { $0.key == uid }) {
+                DeviceDetail(device: d).id(d.key)
             } else {
                 Text("No devices").foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)
             }
@@ -179,6 +179,13 @@ private struct DeviceReorder: ViewModifier {
     }
 }
 
+/// A device that is both output and input (Microsoft Teams Audio) is in both lists. They share one
+/// lazy stack, where two rows with the same ID left one of them blank.
+private extension AudioDevice {
+    var outputRowID: String { "out:" + key }
+    var inputRowID: String { "in:" + key }
+}
+
 private struct DeviceListRow: View {
     @EnvironmentObject var state: AppState
     let device: AudioDevice
@@ -186,9 +193,15 @@ private struct DeviceListRow: View {
 
     var body: some View {
         HStack {
-            AlignedLabel(title: state.displayName(for: device), symbol: state.symbol(for: device))
-                .lineLimit(1)
-                .truncationMode(.tail)
+            VStack(alignment: .leading, spacing: 0) {
+                AlignedLabel(title: state.displayName(for: device), symbol: state.symbol(for: device))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                // Identical monitors are told apart by their serial number.
+                if let s = device.serial {
+                    Text(s).font(.system(size: 9)).opacity(0.65).padding(.leading, 30)
+                }
+            }
             Spacer(minLength: 4)
             if hidden { Image(systemName: "eye.slash").foregroundStyle(.secondary).help("Hidden from the menu") }
         }
@@ -243,16 +256,20 @@ private struct DeviceDetail: View {
                     .background(RoundedRectangle(cornerRadius: 14).fill(Color.primary.opacity(0.08)))
                 VStack(alignment: .leading, spacing: 2) {
                     Text(device.name).font(.headline)
-                    Text([device.hasOutput ? "Output" : nil, device.hasInput ? "Input" : nil].compactMap { $0 }.joined(separator: " and "))
+                    Text([device.hasOutput ? "Output" : nil, device.hasInput ? "Input" : nil].compactMap { $0 }.joined(separator: " and ")
+                         + (device.serial.map { " · Serial \($0)" } ?? ""))
                         .font(.caption).foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                 }
             }
             VStack(alignment: .leading, spacing: 6) {
                 Text("Short name in the menu").font(.caption).foregroundStyle(.secondary)
                 TextField(device.name, text: $alias)
                     .textFieldStyle(.roundedBorder)
-                    .onSubmit { state.setAlias(alias, for: device) }
-                    .onChange(of: alias) { _, v in state.setAlias(v, for: device) }
+                    // Only real edits: filling the field when the device is selected must not save.
+                    .onChange(of: alias) { _, v in
+                        if v != state.settings.devices[device.key]?.alias ?? "" { state.setAlias(v, for: device) }
+                    }
             }
             VStack(alignment: .leading, spacing: 6) {
                 if device.hasOutput {
@@ -295,7 +312,7 @@ private struct DeviceDetail: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(20)
         }
-        .onAppear { alias = state.settings.devices[device.uid]?.alias ?? "" }
+        .onAppear { alias = state.settings.devices[device.key]?.alias ?? "" }
     }
 }
 
