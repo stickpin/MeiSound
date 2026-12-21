@@ -4,6 +4,13 @@
 
 <h1 align="center">MeiSound</h1>
 
+<div align="center">
+  
+![Version](https://img.shields.io/github/v/release/stickpin/MeiSound)
+![Downloads](https://img.shields.io/github/downloads/stickpin/MeiSound/total)
+
+</div>
+
 <p align="center">A small macOS menu bar app for per-app volume and output routing, with a second output device. No audio driver.</p>
 
 ## Download
