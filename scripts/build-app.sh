@@ -20,32 +20,31 @@ cp "$BIN" "$APP/Contents/MacOS/MeiSound"
 # Release: drop local symbols (smaller binary). Debug builds keep them.
 [ "$CONFIG" = "release" ] && strip -x "$APP/Contents/MacOS/MeiSound"
 
-# App icon
-ICONSET="build/AppIcon.iconset"
-rm -rf "$ICONSET"
-swift scripts/make-icon.swift "$ICONSET"
-# Compile an asset catalog (Assets.car + AppIcon.icns). Recent macOS versions look up the
-# icon by CFBundleIconName in Assets.car; the .icns covers older Finder paths.
-XCASSETS="build/Assets.xcassets"
-rm -rf "$XCASSETS"
-mkdir -p "$XCASSETS/AppIcon.appiconset"
-cp "$ICONSET"/*.png "$XCASSETS/AppIcon.appiconset/"
-echo '{"info":{"version":1,"author":"xcode"}}' > "$XCASSETS/Contents.json"
-{
-  echo '{"images":['
-  sep=""
+# App icon: an Icon Composer document (light and dark fill, symbol layer), so macOS renders it
+# in every "Icon & widget style". actool turns it into Assets.car (looked up by
+# CFBundleIconName) plus AppIcon.icns for macOS before 26.
+swift scripts/make-icon.swift Resources/AppIcon.icon
+# Absolute paths: actool resolves relative ones against $PWD, which can differ from the real directory.
+ROOT="$(pwd -P)"
+xcrun actool --compile "$ROOT/$APP/Contents/Resources" --platform macosx --minimum-deployment-target 14.2 \
+      --app-icon AppIcon --output-partial-info-plist "$ROOT/build/actool-partial.plist" "$ROOT/Resources/AppIcon.icon" > build/actool.log 2>&1 \
+  || { echo "actool failed (see build/actool.log)"; exit 1; }
+# actool's .icns only has small sizes: replace it with the light (default) rendering at every size.
+ICTOOL="$(xcode-select -p)/../Applications/Icon Composer.app/Contents/Executables/ictool"
+if [ -x "$ICTOOL" ]; then
+  ICONSET="build/AppIcon.iconset"
+  rm -rf "$ICONSET"; mkdir -p "$ICONSET"
   for s in 16 32 128 256 512; do
     for sc in 1 2; do
       suffix=""; [ "$sc" = 2 ] && suffix="@2x"
-      printf '%s{"idiom":"mac","size":"%sx%s","scale":"%sx","filename":"icon_%sx%s%s.png"}' "$sep" "$s" "$s" "$sc" "$s" "$s" "$suffix"
-      sep=","
+      # ictool draws the tile edge to edge; macOS icons use 824 of 1024 px, so render smaller and pad.
+      px=$(( s * sc )); tile=$(( px * 824 / 1024 ))
+      out="$ROOT/$ICONSET/icon_${s}x${s}${suffix}.png"
+      "$ICTOOL" "$ROOT/Resources/AppIcon.icon" --export-image --output-file "$out" \
+        --platform macOS --rendition Default --width "$tile" --height "$tile" --scale 1 > /dev/null
+      sips -p "$px" "$px" "$out" > /dev/null
     done
   done
-  echo '],"info":{"version":1,"author":"xcode"}}'
-} > "$XCASSETS/AppIcon.appiconset/Contents.json"
-if ! xcrun actool --compile "$APP/Contents/Resources" --platform macosx --minimum-deployment-target 14.2 \
-      --app-icon AppIcon --output-partial-info-plist build/actool-partial.plist "$XCASSETS" > build/actool.log 2>&1; then
-  echo "actool failed (see build/actool.log); falling back to iconutil"
   iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/AppIcon.icns"
 fi
 

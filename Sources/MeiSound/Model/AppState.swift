@@ -78,6 +78,7 @@ final class AppState: ObservableObject {
     /// Volume/mute writes can block for a while on some devices (Bluetooth), so they run here,
     /// in order, instead of on the main thread.
     private let deviceQueue = DispatchQueue(label: "MeiSound.DeviceWrites", qos: .userInitiated)
+    private lazy var usbWake = USBWake(queue: deviceQueue)
 
     private func hasHW(_ d: AudioDevice) -> Bool {
         if let v = hwVolume[d.id] { return v }
@@ -110,6 +111,7 @@ final class AppState: ObservableObject {
         NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
                 guard let self else { return }
+                self.usbWake.finish()
                 self.engine.stopAll()
                 SettingsStore.saveNow(self.settings)
             }
@@ -445,12 +447,18 @@ final class AppState: ObservableObject {
             // A device's lowest hardware step is often not silent, so 0% also mutes (like macOS).
             // Unmute before raising and mute after lowering, so the device never briefly plays
             // the new level muted (or the old level unmuted).
-            let id = d.id
+            let id = d.id, transport = d.transport, name = d.name, wake = usbWake
+            let quiet = ownWriteMarker(which)
             deviceQueue.async {
                 let isMuted = Devices.isMuted(id, .output)
-                if !shouldMute && isMuted { Devices.setMuted(id, .output, false) }
+                if isMuted { wake.noteChange(id, muted: true) }   // remembers since when, if new
+                if !shouldMute && isMuted {
+                    wake.willUnmute(id, transport: transport, name: name, volume: v, onWrite: quiet)
+                    Devices.setMuted(id, .output, false)
+                }
                 Devices.setVolume(id, .output, v)
                 if shouldMute && !isMuted { Devices.setMuted(id, .output, true) }
+                wake.noteChange(id, muted: shouldMute || (isMuted && shouldMute))
             }
         } else {
             settings.softVolume[d.key] = v
@@ -489,6 +497,16 @@ final class AppState: ObservableObject {
         VolumeFeedback.shared.play(onDeviceUID: target.uid, volume: gain)
     }
 
+    /// For writes made later on deviceQueue (USBWake): mark them as MeiSound's own, so they don't
+    /// show the volume popup or make the icons flicker.
+    private func ownWriteMarker(_ which: Int) -> () -> Void {
+        { [weak self] in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { self?.ownChangeUntil[which] = Date().addingTimeInterval(1.2) }
+            }
+        }
+    }
+
     private func markOwnChange(_ which: Int) {
         ownChangeUntil[which] = Date().addingTimeInterval(0.4)
         // Once things settle, read the real state once in case the device did something else.
@@ -515,8 +533,14 @@ final class AppState: ObservableObject {
         } else if let d = output1 {
             markOwnChange(1)
             let newMuted = !output1Muted
-            let id = d.id
-            deviceQueue.async { Devices.setMuted(id, .output, newMuted) }
+            let id = d.id, transport = d.transport, name = d.name, wake = usbWake, v = output1Volume
+            let quiet = ownWriteMarker(1)
+            deviceQueue.async {
+                if Devices.isMuted(id, .output) { wake.noteChange(id, muted: true) }
+                if !newMuted { wake.willUnmute(id, transport: transport, name: name, volume: v, onWrite: quiet) }
+                Devices.setMuted(id, .output, newMuted)
+                wake.noteChange(id, muted: newMuted)
+            }
             output1Muted = newMuted
         }
         if fromShortcut { showHUD(for: which) }

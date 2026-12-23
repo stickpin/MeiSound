@@ -86,7 +86,8 @@ The app is not signed with a Developer ID, so macOS may refuse to open it after 
 - `Sources/MeiSound/Model` – settings and app state (routing, shortcuts)
 - `Sources/MeiSound/UI` – menu bar popup, Settings window, volume popup
 - `Sources/MeiSound/System` – menu bar item, global shortcuts, volume keys, Bluetooth, alert volume
-- `scripts` – app bundle build and icon renderer (`icon-base.png` is the shared Mei icon tile with the "MEI" text, the symbol is drawn on top)
+- `Resources/AppIcon.icon` – the app icon (Icon Composer document: light and dark fill, symbol layer drawn by `scripts/make-icon.swift`)
+- `scripts` – app bundle build, install and icon layers
 
 ## Limitations
 
