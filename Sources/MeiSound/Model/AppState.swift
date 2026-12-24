@@ -159,6 +159,10 @@ final class AppState: ObservableObject {
         output2 = outputs.first { $0.key == settings.output2UID && $0.id != d1 }
 
         scheduleAvoidHidden()
+        // Outputs already muted when MeiSound sees them count as muted for a long time (USBWake).
+        for d in [output1, output2].compactMap({ $0 }) where Devices.isMuted(d.id, .output) {
+            usbWake.noteChange(d.id, muted: true)
+        }
         applySystemSoundsRoute()
         applyChannelSwaps()
         readLevels()
@@ -259,6 +263,15 @@ final class AppState: ObservableObject {
         if let until = ownChangeUntil[which], Date() < until { return }
         let before2 = output2Volume, beforeMute2 = output2Muted
         readLevels()
+        // Mute or unmute from outside MeiSound (System Settings, the macOS volume keys): same wake.
+        if which == 1 || which == 2, let d = which == 1 ? output1 : output2 {
+            let id = d.id, transport = d.transport, name = d.name, wake = usbWake, quiet = ownWriteMarker(which)
+            deviceQueue.async {
+                let muted = Devices.isMuted(id, .output) || Devices.volume(id, .output) <= 0.0001
+                if !muted { wake.willUnmute(id, transport: transport, name: name, onWrite: quiet) }
+                wake.noteChange(id, muted: muted)
+            }
+        }
         if which == 2, before2 != output2Volume || beforeMute2 != output2Muted { applyRouting() }
         // Output 2 changes from anywhere get our popup. Output 1 changes from the Mac
         // volume keys already get the macOS popup, so we stay quiet to avoid two.
@@ -453,12 +466,12 @@ final class AppState: ObservableObject {
                 let isMuted = Devices.isMuted(id, .output)
                 if isMuted { wake.noteChange(id, muted: true) }   // remembers since when, if new
                 if !shouldMute && isMuted {
-                    wake.willUnmute(id, transport: transport, name: name, volume: v, onWrite: quiet)
+                    wake.willUnmute(id, transport: transport, name: name, onWrite: quiet)
                     Devices.setMuted(id, .output, false)
                 }
                 Devices.setVolume(id, .output, v)
                 if shouldMute && !isMuted { Devices.setMuted(id, .output, true) }
-                wake.noteChange(id, muted: shouldMute || (isMuted && shouldMute))
+                wake.noteChange(id, muted: shouldMute)
             }
         } else {
             settings.softVolume[d.key] = v
@@ -533,11 +546,11 @@ final class AppState: ObservableObject {
         } else if let d = output1 {
             markOwnChange(1)
             let newMuted = !output1Muted
-            let id = d.id, transport = d.transport, name = d.name, wake = usbWake, v = output1Volume
+            let id = d.id, transport = d.transport, name = d.name, wake = usbWake
             let quiet = ownWriteMarker(1)
             deviceQueue.async {
                 if Devices.isMuted(id, .output) { wake.noteChange(id, muted: true) }
-                if !newMuted { wake.willUnmute(id, transport: transport, name: name, volume: v, onWrite: quiet) }
+                if !newMuted { wake.willUnmute(id, transport: transport, name: name, onWrite: quiet) }
                 Devices.setMuted(id, .output, newMuted)
                 wake.noteChange(id, muted: newMuted)
             }
