@@ -9,7 +9,8 @@ private let log = Logger(subsystem: "MeiSound", category: "USBWake")
 /// silent until power-cycled. What brings them back is a full mute → unmute with a short pause
 /// while they're awake, so MeiSound does exactly that, once, shortly after it unmutes such a device.
 ///
-/// Only for USB outputs, and only when the device had been muted for a while (or since before
+/// Off by default: only for USB outputs the user switched it on for (Settings › Devices, "Wake
+/// speakers after a long mute"), and only when the device had been muted for a while (or since before
 /// MeiSound started). It waits until the volume has stopped changing for a second (the user is
 /// usually still turning it up), and is dropped if the device is muted again meanwhile.
 final class USBWake {
@@ -28,9 +29,17 @@ final class USBWake {
     private var seenUnmuted: Set<AudioObjectID> = []
     private var pending: [AudioObjectID: Pending] = [:]
     private var inProgress: Set<AudioObjectID> = []
+    private var enabled: Set<AudioObjectID> = []
     private let lock = NSLock()
 
     init(queue: DispatchQueue) { self.queue = queue }
+
+    /// The devices it may run for; any other device's pending wake is dropped.
+    func setEnabled(_ ids: Set<AudioObjectID>) {
+        lock.lock(); defer { lock.unlock() }
+        enabled = ids
+        for id in pending.keys where !ids.contains(id) { pending[id] = nil }
+    }
 
     /// Call after every mute/volume change MeiSound makes on a device (any thread).
     /// Muted again: the pending wake is dropped. Still unmuted: it waits another second.
@@ -51,6 +60,7 @@ final class USBWake {
     func willUnmute(_ id: AudioObjectID, transport: UInt32, name: String, onWrite: @escaping () -> Void) {
         guard transport == kAudioDeviceTransportTypeUSB else { return }
         lock.lock(); defer { lock.unlock() }
+        guard enabled.contains(id) else { return }
         guard let since = mutedAt[id], pending[id] == nil else { return }
         let mutedFor = Date().timeIntervalSince(since)
         guard mutedFor >= Self.threshold else { return }
@@ -70,7 +80,7 @@ final class USBWake {
 
     private func run(_ id: AudioObjectID, _ token: Int) {
         lock.lock()
-        guard let p = pending[id], p.token == token else { lock.unlock(); return }   // superseded
+        guard let p = pending[id], p.token == token, enabled.contains(id) else { lock.unlock(); return }   // superseded or switched off
         pending[id] = nil
         lock.unlock()
         guard !Devices.isMuted(id, .output) else {

@@ -159,6 +159,7 @@ final class AppState: ObservableObject {
         output2 = outputs.first { $0.key == settings.output2UID && $0.id != d1 }
 
         scheduleAvoidHidden()
+        updateUSBWakeDevices()
         // Outputs already muted when MeiSound sees them count as muted for a long time (USBWake).
         for d in [output1, output2].compactMap({ $0 }) where Devices.isMuted(d.id, .output) {
             usbWake.noteChange(d.id, muted: true)
@@ -194,6 +195,18 @@ final class AppState: ObservableObject {
     }
 
     func isSwapLR(_ d: AudioDevice) -> Bool { settings.devices[d.key]?.swapLR == true }
+
+    // MARK: USB speaker wake (optional, per device)
+
+    func canUSBWake(_ d: AudioDevice) -> Bool { d.hasOutput && d.transport == kAudioDeviceTransportTypeUSB }
+    func isUSBWake(_ d: AudioDevice) -> Bool { settings.devices[d.key]?.usbWake == true }
+    func setUSBWake(_ on: Bool, for d: AudioDevice) {
+        settings.devices[d.key, default: DeviceLook()].usbWake = on ? true : nil
+        updateUSBWakeDevices()
+    }
+    private func updateUSBWakeDevices() {
+        usbWake.setEnabled(Set(outputs.filter { canUSBWake($0) && isUSBWake($0) }.map(\.id)))
+    }
 
     func setSwapLR(_ on: Bool, for d: AudioDevice) {
         var look = settings.devices[d.key] ?? DeviceLook()

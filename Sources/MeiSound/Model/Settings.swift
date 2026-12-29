@@ -51,6 +51,8 @@ struct DeviceLook: Codable, Equatable {
     var swapLR: Bool?
     /// The device's stereo channels before MeiSound swapped them, restored when switched off.
     var originalStereo: [UInt32]?
+    /// USB output only: re-send mute/unmute after a long mute (USBWake). Off unless switched on.
+    var usbWake: Bool?
 }
 
 struct Settings: Codable, Equatable {

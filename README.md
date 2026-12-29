@@ -36,6 +36,7 @@ Download the latest `MeiSound-x.y.z.zip` from the [Releases](../../releases/late
 - Menu bar icon that follows output 1: mute, volume level, or the device's icon.
 - Devices: short names, custom icons, and hiding devices from the pickers.
 - Software volume for devices that have no volume control of their own.
+- Optional, per USB speaker: "Wake speakers after a long mute". Some USB speakers stay silent after a long time muted; with this on, MeiSound sends them a short mute and unmute after you unmute them.
 - Right-click the menu bar icon for Settings, About and Quit.
 - Launch at login.
 - Only one copy runs at a time; opening a second one says so.

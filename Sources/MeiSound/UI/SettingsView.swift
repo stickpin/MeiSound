@@ -281,6 +281,11 @@ private struct DeviceDetail: View {
                             get: { state.isSwapLR(device) },
                             set: { state.setSwapLR($0, for: device) }))
                     }
+                    if state.canUSBWake(device) {
+                        Toggle("Wake speakers after a long mute", isOn: Binding(
+                            get: { state.isUSBWake(device) },
+                            set: { state.setUSBWake($0, for: device) }))
+                    }
                 }
                 if device.hasInput {
                     Toggle("Show in the menu’s microphone list", isOn: Binding(
@@ -288,6 +293,10 @@ private struct DeviceDetail: View {
                         set: { state.setHidden(!$0, device, output: false) }))
                 }
                 Text("Hiding the device in use switches to the next visible one in your order. With no visible device left, output 1 and the microphone stay as they are and output 2 is None.").font(.caption).foregroundStyle(.secondary)
+                if state.canUSBWake(device) {
+                    Text("Turn on “Wake speakers” if these speakers stay silent after being muted for a while. You may hear a short gap when you unmute them.")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
                 if device.hasOutput && state.canSwapLR(device) {
                     Text("Swapping left and right applies to every app on this device, like “Configure Speakers” in Audio MIDI Setup.")
                         .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
